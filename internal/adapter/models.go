@@ -80,6 +80,7 @@ type NoticeEvent struct {
 	GroupID    int64  `json:"group_id"`
 	OperatorID int64  `json:"operator_id"`
 	TargetID   int64  `json:"target_id"`
+	MessageID  int64  `json:"message_id,omitempty"` // 被撤回消息 ID（group_recall / friend_recall）
 	File       *struct {
 		ID    string `json:"id"`
 		Name  string `json:"name"`

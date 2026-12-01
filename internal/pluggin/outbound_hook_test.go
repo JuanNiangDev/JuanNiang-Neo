@@ -253,3 +253,43 @@ end
 		t.Fatalf("非法引用 ID 应被忽略，实际 %v", id3)
 	}
 }
+
+func TestNoticeGroupRecallPassesStringMessageID(t *testing.T) {
+	pe, _ := newMiniTestEngine(t, nil)
+	L := loadMiniPlugin(t, pe, "recallwatch", `
+got_notice = ""
+got_gid = 0
+got_mid = ""
+function on_notice(ev)
+    got_notice = ev.notice_type or ""
+    got_gid = ev.group_id or 0
+    got_mid = ev.message_id or ""
+    return false
+end
+`)
+	p := pe.pluginByName("recallwatch")
+
+	res := pe.Dispatch(adapter.Event{
+		PostType: "notice",
+		Notice: &adapter.NoticeEvent{
+			NoticeType: "group_recall",
+			GroupID:    903124989,
+			UserID:     2001,
+			OperatorID: 2002,
+			MessageID:  9223372036854775123,
+		},
+	})
+	if res.Consumed {
+		t.Fatal("on_notice 返回 false 时不应消费事件")
+	}
+
+	p.stateMu.Lock()
+	gotNotice := lua.LVAsString(L.GetGlobal("got_notice"))
+	gotGID := int64(lua.LVAsNumber(L.GetGlobal("got_gid")))
+	gotMID := lua.LVAsString(L.GetGlobal("got_mid"))
+	p.stateMu.Unlock()
+
+	if gotNotice != "group_recall" || gotGID != 903124989 || gotMID != "9223372036854775123" {
+		t.Fatalf("group_recall 字段透传异常: notice=%q gid=%d mid=%q", gotNotice, gotGID, gotMID)
+	}
+}

@@ -1002,6 +1002,7 @@ func (pe *PluginEngine) Dispatch(ev adapter.Event) DispatchResult {
 				OperatorID: n.OperatorID,
 				TargetID:   n.TargetID,
 				Duration:   n.Duration,
+				MessageID:  n.MessageID,
 				Admins:     ev.Admins,
 			}
 			if n.File != nil {

@@ -42,8 +42,8 @@ local M = {}
 ---@field comment string? 验证消息
 ---@field flag string? 请求标识（用于同意/拒绝）
 ---
---- message 事件附加字段:
----@field message_id number? 消息 ID
+--- message / recall notice 事件附加字段:
+---@field message_id string? 消息 ID（message 与 group_recall / friend_recall 通知均以字符串提供，保留 19 位精度）
 ---@field sender table? 发送者信息 {user_id, nickname, sex, age, card}
 ---
 --- 消息段格式 (用于 send_private_msg / send_group_msg 第二个参数):
