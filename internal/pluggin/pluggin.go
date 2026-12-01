@@ -1711,8 +1711,13 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 				return
 			}
 			var n adapter.ForwardNode
-			if id := nt.RawGetString("id"); id.Type() == lua.LTNumber {
-				n.ID = int64(id.(lua.LNumber))
+			if rawID := nt.RawGetString("id"); rawID != lua.LNil {
+				id, err := luaMsgID(rawID)
+				if err != nil {
+					log.Warn("插件合并转发节点 id 参数无效，忽略引用 ID", "id", rawID.String(), "err", err)
+				} else {
+					n.ID = id
+				}
 			}
 			if u := nt.RawGetString("user_id"); u.Type() == lua.LTNumber {
 				n.Uin = int64(u.(lua.LNumber))

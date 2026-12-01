@@ -195,3 +195,61 @@ end
 		t.Fatalf("无 onebot11 权限的插件不应收到 on_outbound_message，实际 %d", noPermHits)
 	}
 }
+
+func TestForwardNodesAcceptStringAndNumberID(t *testing.T) {
+	pe, _ := newMiniTestEngine(t, nil)
+
+	srcL := loadMiniPlugin(t, pe, "fwdsrc", `
+local jn = require("jn")
+function send_both()
+    return jn.onebot11.send_group_forward_msg_sync(903124989, {
+        { id = "9223372036854775001" },
+        { id = 42 },
+        { id = "not-a-number", user_id = 1000, nickname = "Bot", content = "fallback" },
+    })
+end
+`)
+	obsL := loadMiniPlugin(t, pe, "fwdobs", `
+got_nodes = nil
+function on_outbound_message(ev)
+    if ev.send_kind == "forward" then
+        got_nodes = ev.nodes
+    end
+end
+`)
+	pe.pluginByName("fwdsrc").Manifest.Permissions = []string{"onebot11"}
+	pe.pluginByName("fwdobs").Manifest.Permissions = []string{"onebot11"}
+
+	srcP := pe.pluginByName("fwdsrc")
+	obsP := pe.pluginByName("fwdobs")
+
+	srcP.stateMu.Lock()
+	err := srcL.DoString(`assert(send_both())`)
+	srcP.stateMu.Unlock()
+	if err != nil {
+		t.Fatalf("send_both 失败: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		obsP.stateMu.Lock()
+		defer obsP.stateMu.Unlock()
+		return obsL.GetGlobal("got_nodes") != lua.LNil
+	})
+
+	obsP.stateMu.Lock()
+	nodesTbl := obsL.GetGlobal("got_nodes").(*lua.LTable)
+	id1 := lua.LVAsString(nodesTbl.RawGetInt(1).(*lua.LTable).RawGetString("id"))
+	id2 := lua.LVAsString(nodesTbl.RawGetInt(2).(*lua.LTable).RawGetString("id"))
+	id3 := nodesTbl.RawGetInt(3).(*lua.LTable).RawGetString("id")
+	obsP.stateMu.Unlock()
+
+	if id1 != "9223372036854775001" {
+		t.Fatalf("19位字符串引用 ID 精度应完整保留，实际 %q", id1)
+	}
+	if id2 != "42" {
+		t.Fatalf("数字引用 ID 应解析为 42，实际 %q", id2)
+	}
+	if id3 != lua.LNil {
+		t.Fatalf("非法引用 ID 应被忽略，实际 %v", id3)
+	}
+}
