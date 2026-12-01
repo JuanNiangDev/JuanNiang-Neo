@@ -447,4 +447,19 @@ M.command = {
     end,
 }
 
+---@class jn.OutboundEvent 插件出站消息事件（由其它插件调用 OneBot11 发送 API 后异步触发 on_outbound_message(event)）
+---@field post_type string 固定 "outbound"
+---@field source_plugin string 发出该消息的插件名（engine 会自动跳过源插件自身以防递归）
+---@field message_type string "group" | "private"
+---@field group_id number? 群号（message_type == "group"）
+---@field user_id number? QQ 号（message_type == "private"）
+---@field send_kind string "msg" | "forward" | "sticker"
+---@field message_id string 发送成功后的消息 ID（字符串）
+---@field time number 发送时间戳（Unix 秒）
+---@field is_reply boolean 是否包含引用回复段
+---@field reply_to string? 被引用消息 ID
+---@field raw_message string 文本摘要/原文
+---@field message table[]? 消息段数组（send_kind == "msg" | "sticker"）
+---@field nodes table[]? 合并转发节点数组（send_kind == "forward"）
+
 return M
