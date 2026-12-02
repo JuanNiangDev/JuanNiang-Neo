@@ -37,6 +37,19 @@ func (pe *PluginEngine) emitOutboundAsync(ev OutboundEvent) {
 	go pe.dispatchOutboundMessage(ev)
 }
 
+func outboundCurrentEvent(ev OutboundEvent) EventData {
+	out := EventData{
+		PostType:    "outbound",
+		MessageType: ev.MessageType,
+	}
+	if ev.MessageType == "group" {
+		out.GroupID = ev.TargetID
+	} else {
+		out.UserID = ev.TargetID
+	}
+	return out
+}
+
 func (pe *PluginEngine) dispatchOutboundMessage(ev OutboundEvent) {
 	for _, p := range pe.snapshot() {
 		if p.Manifest.Name == ev.SourcePlugin {
@@ -56,6 +69,8 @@ func (pe *PluginEngine) dispatchOutboundMessage(ev OutboundEvent) {
 			p.stateMu.Unlock()
 			continue
 		}
+		prevEv := p.currentEv
+		p.currentEv = outboundCurrentEvent(ev)
 		table := outboundEventToLua(p.State, ev)
 		p.State.Push(fn)
 		p.State.Push(table)
@@ -66,6 +81,7 @@ func (pe *PluginEngine) dispatchOutboundMessage(ev OutboundEvent) {
 		} else {
 			metrics.PluginHookDuration.WithLabelValues(filepath.Base(p.Dir), "on_outbound_message").Observe(time.Since(start).Seconds())
 		}
+		p.currentEv = prevEv
 		p.stateMu.Unlock()
 	}
 }

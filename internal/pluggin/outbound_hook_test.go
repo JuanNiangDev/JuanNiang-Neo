@@ -197,7 +197,7 @@ end
 }
 
 func TestForwardNodesAcceptStringAndNumberID(t *testing.T) {
-	pe, _ := newMiniTestEngine(t, nil)
+	pe, adp := newMiniTestEngine(t, nil)
 
 	srcL := loadMiniPlugin(t, pe, "fwdsrc", `
 local jn = require("jn")
@@ -210,10 +210,14 @@ function send_both()
 end
 `)
 	obsL := loadMiniPlugin(t, pe, "fwdobs", `
+local jn = require("jn")
 got_nodes = nil
+re_fwd_ok = false
 function on_outbound_message(ev)
-    if ev.send_kind == "forward" then
+    if ev.send_kind == "forward" and ev.source_plugin == "fwdsrc" then
         got_nodes = ev.nodes
+        local ok, err = jn.onebot11.send_private_forward_msg_sync(888888, ev.nodes)
+        re_fwd_ok = (ok ~= false and err == nil)
     end
 end
 `)
@@ -233,7 +237,7 @@ end
 	waitFor(t, func() bool {
 		obsP.stateMu.Lock()
 		defer obsP.stateMu.Unlock()
-		return obsL.GetGlobal("got_nodes") != lua.LNil
+		return obsL.GetGlobal("got_nodes") != lua.LNil && lua.LVAsBool(obsL.GetGlobal("re_fwd_ok"))
 	})
 
 	obsP.stateMu.Lock()
@@ -251,6 +255,116 @@ end
 	}
 	if id3 != lua.LNil {
 		t.Fatalf("非法引用 ID 应被忽略，实际 %v", id3)
+	}
+	adp.mu.Lock()
+	defer adp.mu.Unlock()
+	foundReFwd := false
+	for _, g := range adp.groups {
+		if g == "private_forward:888888:3" {
+			foundReFwd = true
+		}
+	}
+	if !foundReFwd {
+		t.Fatalf("透传 ev.nodes 到私聊合并转发应成功，实际记录 %v", adp.groups)
+	}
+}
+
+func TestOutboundHookSetsAndRestoresCurrentEvent(t *testing.T) {
+	pe, _ := newMiniTestEngine(t, nil)
+
+	srcL := loadMiniPlugin(t, pe, "ctxsrc", `
+local jn = require("jn")
+function send_group()
+    return jn.onebot11.send_group_msg_sync(903124989, "ctx-msg")
+end
+`)
+	obsL := loadMiniPlugin(t, pe, "ctxobs", `
+local jn = require("jn")
+sync_area = nil
+async_area = nil
+function on_outbound_message(ev)
+    sync_area = jn.agent.get_current_chat_area()
+    jn.timer.after(0.01, {})
+end
+function on_timer_response(req_id, ctx, res, err)
+    async_area = jn.agent.get_current_chat_area()
+end
+`)
+	srcP := pe.pluginByName("ctxsrc")
+	obsP := pe.pluginByName("ctxobs")
+	srcP.Manifest.Permissions = []string{"onebot11"}
+	obsP.Manifest.Permissions = []string{"onebot11", "agent", "timer"}
+
+	prev := EventData{PostType: "message", MessageType: "private", UserID: 222222}
+	obsP.stateMu.Lock()
+	obsP.currentEv = prev
+	obsP.stateMu.Unlock()
+
+	srcP.stateMu.Lock()
+	err := srcL.DoString(`assert(send_group())`)
+	srcP.stateMu.Unlock()
+	if err != nil {
+		t.Fatalf("send_group 失败: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		obsP.stateMu.Lock()
+		defer obsP.stateMu.Unlock()
+		return obsL.GetGlobal("sync_area") != lua.LNil && obsL.GetGlobal("async_area") != lua.LNil
+	})
+
+	obsP.stateMu.Lock()
+	syncTbl := obsL.GetGlobal("sync_area").(*lua.LTable)
+	asyncTbl := obsL.GetGlobal("async_area").(*lua.LTable)
+	syncPost := lua.LVAsString(syncTbl.RawGetString("post_type"))
+	syncType := lua.LVAsString(syncTbl.RawGetString("message_type"))
+	syncGID := int64(lua.LVAsNumber(syncTbl.RawGetString("group_id")))
+	syncUID := int64(lua.LVAsNumber(syncTbl.RawGetString("user_id")))
+	asyncType := lua.LVAsString(asyncTbl.RawGetString("message_type"))
+	asyncGID := int64(lua.LVAsNumber(asyncTbl.RawGetString("group_id")))
+	// 注：on_timer_response 回调时 runAsyncCallbacks 会把 p.currentEv 设为 task.event，
+	// 因此在尚未触发异步回调的同步恢复验证前（或另行校验）均应指向 outbound 上下文；
+	// 这里再派发一次同步 outbound 并立即检查 prevEv 恢复不依赖异步任务。
+	obsP.stateMu.Unlock()
+
+	if syncPost != "outbound" || syncType != "group" || syncGID != 903124989 || syncUID != 0 {
+		t.Fatalf("on_outbound_message 同步 currentEv 异常: post=%q type=%q gid=%d uid=%d", syncPost, syncType, syncGID, syncUID)
+	}
+	if asyncType != "group" || asyncGID != 903124989 {
+		t.Fatalf("on_outbound_message 异步 submitAsync currentEv 快照异常: type=%q gid=%d", asyncType, asyncGID)
+	}
+
+	// 验证 dispatchOutboundMessage 结束后 p.currentEv 恢复为 prevEv（私聊触发时不走异步定时器干扰）
+	noTimerL := loadMiniPlugin(t, pe, "ctxrestore", `
+local jn = require("jn")
+seen_gid = 0
+function on_outbound_message(ev)
+    local area = jn.agent.get_current_chat_area()
+    seen_gid = area.group_id or 0
+end
+`)
+	noTimerP := pe.pluginByName("ctxrestore")
+	noTimerP.Manifest.Permissions = []string{"onebot11", "agent"}
+	noTimerP.stateMu.Lock()
+	noTimerP.currentEv = prev
+	noTimerP.stateMu.Unlock()
+
+	srcP.stateMu.Lock()
+	err = srcL.DoString(`assert(send_group())`)
+	srcP.stateMu.Unlock()
+	if err != nil {
+		t.Fatalf("第二次 send_group 失败: %v", err)
+	}
+	waitFor(t, func() bool {
+		noTimerP.stateMu.Lock()
+		defer noTimerP.stateMu.Unlock()
+		return int64(lua.LVAsNumber(noTimerL.GetGlobal("seen_gid"))) == 903124989 && noTimerP.currentEv.UserID == 222222
+	})
+	noTimerP.stateMu.Lock()
+	restored := noTimerP.currentEv
+	noTimerP.stateMu.Unlock()
+	if restored.PostType != prev.PostType || restored.MessageType != prev.MessageType || restored.UserID != prev.UserID || restored.GroupID != 0 {
+		t.Fatalf("dispatchOutboundMessage 结束后未恢复原 currentEv: got %+v, want %+v", restored, prev)
 	}
 }
 
