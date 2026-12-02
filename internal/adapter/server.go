@@ -140,6 +140,24 @@ func (s *wsServer) connDetails() []ConnDetail {
 	return out
 }
 
+const (
+	defaultAPITimeout = 10 * time.Second
+	sendAPITimeout    = 60 * time.Second
+)
+
+// apiTimeoutForAction 返回不同 OneBot11 action 的等待超时：
+// 消息/合并转发投递可能携带外链图片或协议端 Highway 重试，需要 60s 等待完整结果，
+// 避免宿主提前报 timeout 导致上层无法确认失败而漏发纯文本兜底；其它查询/管理仍用 10s。
+func apiTimeoutForAction(action string) time.Duration {
+	switch action {
+	case "send_msg", "send_group_msg", "send_private_msg",
+		"send_group_forward_msg", "send_private_forward_msg":
+		return sendAPITimeout
+	default:
+		return defaultAPITimeout
+	}
+}
+
 func (s *wsServer) callAPI(action string, params map[string]any) (*APIResponse, error) {
 	selfID := s.selfID()
 	if selfID == 0 {
@@ -188,6 +206,9 @@ func (s *wsServer) callAPI(action string, params map[string]any) (*APIResponse, 
 		return nil, fmt.Errorf("write api request: %w", err)
 	}
 
+	timer := time.NewTimer(apiTimeoutForAction(action))
+	defer timer.Stop()
+
 	select {
 	case rsp, ok := <-ch:
 		if !ok {
@@ -198,7 +219,7 @@ func (s *wsServer) callAPI(action string, params map[string]any) (*APIResponse, 
 			return rsp, fmt.Errorf("api %s failed: retcode=%d msg=%s", action, rsp.RetCode, rsp.Msg)
 		}
 		return rsp, nil
-	case <-time.After(10 * time.Second):
+	case <-timer.C:
 		return nil, fmt.Errorf("api %s timeout", action)
 	case <-s.ctx.Done():
 		return nil, s.ctx.Err()
