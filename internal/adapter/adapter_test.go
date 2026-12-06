@@ -131,3 +131,23 @@ func TestStopThenRestart(t *testing.T) {
 		t.Fatal("重新 Start 后应处于运行状态")
 	}
 }
+
+func TestAPITimeoutForAction(t *testing.T) {
+	sendActions := []string{
+		"send_msg",
+		"send_group_msg",
+		"send_private_msg",
+		"send_group_forward_msg",
+		"send_private_forward_msg",
+	}
+	for _, a := range sendActions {
+		if got := apiTimeoutForAction(a); got != 60*time.Second {
+			t.Fatalf("apiTimeoutForAction(%q) = %v, want 60s", a, got)
+		}
+	}
+	for _, a := range []string{"get_msg", "delete_msg", "get_login_info", "get_group_member_info"} {
+		if got := apiTimeoutForAction(a); got != 10*time.Second {
+			t.Fatalf("apiTimeoutForAction(%q) = %v, want 10s", a, got)
+		}
+	}
+}

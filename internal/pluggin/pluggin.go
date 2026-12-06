@@ -698,17 +698,35 @@ func (pe *PluginEngine) HasPluginCommand(raw string) bool {
 	return pe.commands.HasCommand(raw)
 }
 
-// sendReply 内部辅助：根据 event 的 message_type 回复到对应会话。
+// sendReply 内部辅助：根据 event 的 message_type 回复到对应会话，并通知出站消息钩子。
 // 仅当 PluginEngine 持有 adapter 时有效。
-func (pe *PluginEngine) sendReply(event EventData, content string) {
+func (pe *PluginEngine) sendReply(event EventData, content, sourcePlugin string) {
 	if pe.adapter == nil {
 		return
 	}
 	switch event.MessageType {
 	case "private":
-		_, _ = pe.adapter.SendPrivateMsg(event.UserID, content)
+		if id, err := pe.adapter.SendPrivateMsg(event.UserID, content); err == nil && sourcePlugin != "" {
+			pe.emitOutboundAsync(OutboundEvent{
+				SourcePlugin: sourcePlugin,
+				MessageType:  "private",
+				TargetID:     event.UserID,
+				SendKind:     "msg",
+				MessageID:    id,
+				Msg:          content,
+			})
+		}
 	case "group":
-		_, _ = pe.adapter.SendGroupMsg(event.GroupID, content)
+		if id, err := pe.adapter.SendGroupMsg(event.GroupID, content); err == nil && sourcePlugin != "" {
+			pe.emitOutboundAsync(OutboundEvent{
+				SourcePlugin: sourcePlugin,
+				MessageType:  "group",
+				TargetID:     event.GroupID,
+				SendKind:     "msg",
+				MessageID:    id,
+				Msg:          content,
+			})
+		}
 	}
 }
 
@@ -984,6 +1002,7 @@ func (pe *PluginEngine) Dispatch(ev adapter.Event) DispatchResult {
 				OperatorID: n.OperatorID,
 				TargetID:   n.TargetID,
 				Duration:   n.Duration,
+				MessageID:  n.MessageID,
 				Admins:     ev.Admins,
 			}
 			if n.File != nil {
@@ -1073,11 +1092,14 @@ func (pe *PluginEngine) dispatchMessage(ev adapter.Event) DispatchResult {
 	if strings.HasPrefix(strings.TrimSpace(pluginEvent.RawMessage), "/") {
 		node, args, hint := pe.commands.Match(pluginEvent.RawMessage)
 		var c bool
-		var reply string
+		var reply, cmdPlugin string
 		var err error
 		switch {
 		case node != nil:
 			c, reply, err = pe.execCommand(node, args, pluginEvent)
+			if !node.Builtin {
+				cmdPlugin = node.PluginName
+			}
 		case hint != "":
 			c, reply = true, hint
 		}
@@ -1086,7 +1108,7 @@ func (pe *PluginEngine) dispatchMessage(ev adapter.Event) DispatchResult {
 		}
 		if c || reply != "" {
 			if reply != "" {
-				pe.sendReply(pluginEvent, reply)
+				pe.sendReply(pluginEvent, reply, cmdPlugin)
 			}
 			return DispatchResult{Consumed: true, Event: ev}
 		}
@@ -1690,8 +1712,13 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 				return
 			}
 			var n adapter.ForwardNode
-			if id := nt.RawGetString("id"); id.Type() == lua.LTNumber {
-				n.ID = int64(id.(lua.LNumber))
+			if rawID := nt.RawGetString("id"); rawID != lua.LNil {
+				id, err := luaMsgID(rawID)
+				if err != nil {
+					log.Warn("插件合并转发节点 id 参数无效，忽略引用 ID", "id", rawID.String(), "err", err)
+				} else {
+					n.ID = id
+				}
 			}
 			if u := nt.RawGetString("user_id"); u.Type() == lua.LTNumber {
 				n.Uin = int64(u.(lua.LNumber))
@@ -1737,50 +1764,69 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		}
 	}
 
+	parseOutboundArg := func(L *lua.LState) any {
+		arg := L.Get(2)
+		var msg any
+		if arg.Type() == lua.LTTable {
+			msg = buildSegments(arg.(*lua.LTable))
+		} else if arg.Type() == lua.LTString {
+			msg = string(arg.(lua.LString))
+		} else {
+			msg = arg.String()
+		}
+		return applyReplyTo(msg, L.Get(3)) // 可选 reply_to=被引用消息ID
+	}
+
+	dispatchSentMsg := func(msgType string, targetID, msgID int64, sendKind string, msg any) {
+		pe.emitOutboundAsync(OutboundEvent{
+			SourcePlugin: pluginName,
+			MessageType:  msgType,
+			TargetID:     targetID,
+			SendKind:     sendKind,
+			MessageID:    msgID,
+			Msg:          msg,
+		})
+	}
+
+	dispatchSentForward := func(msgType string, targetID, msgID int64, nodes []adapter.ForwardNode) {
+		pe.emitOutboundAsync(OutboundEvent{
+			SourcePlugin: pluginName,
+			MessageType:  msgType,
+			TargetID:     targetID,
+			SendKind:     "forward",
+			MessageID:    msgID,
+			Nodes:        nodes,
+		})
+	}
+
 	obTable := L.NewTable()
 	funcs := map[string]lua.LGFunction{
 		"send_private_msg": func(L *lua.LState) int {
 			userID := int64(L.CheckNumber(1))
-			arg := L.Get(2)
-			var msg any
-			if arg.Type() == lua.LTTable {
-				msg = buildSegments(arg.(*lua.LTable))
-			} else if arg.Type() == lua.LTString {
-				msg = string(arg.(lua.LString))
-			} else {
-				msg = arg.String()
-			}
-			msg = applyReplyTo(msg, L.Get(3)) // 可选 reply_to=被引用消息ID
+			msg := parseOutboundArg(L)
 			// 插件发消息异步，不阻塞命令 handler 返回
 			go func() {
 				t0 := time.Now()
-				if _, err := sendAdp.SendPrivateMsg(userID, msg); err != nil {
+				if msgID, err := sendAdp.SendPrivateMsg(userID, msg); err != nil {
 					log.Warn("插件异步发送私聊消息失败", "plugin", pluginName, "user_id", userID, "err", err)
 				} else {
 					log.Debug("插件异步发送私聊消息完成", "plugin", pluginName, "user_id", userID, "dur_ms", time.Since(t0).Milliseconds())
+					dispatchSentMsg("private", userID, msgID, "msg", msg)
 				}
 			}()
 			return pushOk(L)
 		},
 		"send_group_msg": func(L *lua.LState) int {
 			groupID := int64(L.CheckNumber(1))
-			arg := L.Get(2)
-			var msg any
-			if arg.Type() == lua.LTTable {
-				msg = buildSegments(arg.(*lua.LTable))
-			} else if arg.Type() == lua.LTString {
-				msg = string(arg.(lua.LString))
-			} else {
-				msg = arg.String()
-			}
-			msg = applyReplyTo(msg, L.Get(3)) // 可选 reply_to=被引用消息ID
+			msg := parseOutboundArg(L)
 			// 插件发消息异步，不阻塞命令 handler 返回
 			go func() {
 				t0 := time.Now()
-				if _, err := sendAdp.SendGroupMsg(groupID, msg); err != nil {
+				if msgID, err := sendAdp.SendGroupMsg(groupID, msg); err != nil {
 					log.Warn("插件异步发送群消息失败", "plugin", pluginName, "group_id", groupID, "err", err)
 				} else {
 					log.Debug("插件异步发送群消息完成", "plugin", pluginName, "group_id", groupID, "dur_ms", time.Since(t0).Milliseconds())
+					dispatchSentMsg("group", groupID, msgID, "msg", msg)
 				}
 			}()
 			return pushOk(L)
@@ -1792,8 +1838,10 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			stickerID := L.CheckString(2)
 			go func() {
 				msg := fmt.Sprintf("[CQ:image,file=stk://%s,subType=1]", stickerID)
-				if _, err := sendAdp.SendGroupMsg(groupID, msg); err != nil {
+				if msgID, err := sendAdp.SendGroupMsg(groupID, msg); err != nil {
 					log.Warn("插件异步发送群表情失败", "plugin", pluginName, "group_id", groupID, "sticker", stickerID, "err", err)
+				} else {
+					dispatchSentMsg("group", groupID, msgID, "sticker", msg)
 				}
 			}()
 			return pushOk(L)
@@ -1803,40 +1851,30 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			stickerID := L.CheckString(2)
 			go func() {
 				msg := fmt.Sprintf("[CQ:image,file=stk://%s,subType=1]", stickerID)
-				if _, err := sendAdp.SendPrivateMsg(userID, msg); err != nil {
+				if msgID, err := sendAdp.SendPrivateMsg(userID, msg); err != nil {
 					log.Warn("插件异步发送私聊表情失败", "plugin", pluginName, "user_id", userID, "sticker", stickerID, "err", err)
+				} else {
+					dispatchSentMsg("private", userID, msgID, "sticker", msg)
 				}
 			}()
 			return pushOk(L)
 		},
 		"send_private_msg_sync": func(L *lua.LState) int {
 			userID := int64(L.CheckNumber(1))
-			arg := L.Get(2)
-			var msg any
-			if arg.Type() == lua.LTTable {
-				msg = buildSegments(arg.(*lua.LTable))
-			} else if arg.Type() == lua.LTString {
-				msg = string(arg.(lua.LString))
-			} else {
-				msg = arg.String()
+			msg := parseOutboundArg(L)
+			msgID, err := sendAdp.SendPrivateMsg(userID, msg)
+			if err == nil {
+				dispatchSentMsg("private", userID, msgID, "msg", msg)
 			}
-			msg = applyReplyTo(msg, L.Get(3)) // 可选 reply_to=被引用消息ID
-			_, err := sendAdp.SendPrivateMsg(userID, msg)
 			return pushResult(L, err)
 		},
 		"send_group_msg_sync": func(L *lua.LState) int {
 			groupID := int64(L.CheckNumber(1))
-			arg := L.Get(2)
-			var msg any
-			if arg.Type() == lua.LTTable {
-				msg = buildSegments(arg.(*lua.LTable))
-			} else if arg.Type() == lua.LTString {
-				msg = string(arg.(lua.LString))
-			} else {
-				msg = arg.String()
+			msg := parseOutboundArg(L)
+			msgID, err := sendAdp.SendGroupMsg(groupID, msg)
+			if err == nil {
+				dispatchSentMsg("group", groupID, msgID, "msg", msg)
 			}
-			msg = applyReplyTo(msg, L.Get(3)) // 可选 reply_to=被引用消息ID
-			_, err := sendAdp.SendGroupMsg(groupID, msg)
 			return pushResult(L, err)
 		},
 		// send_group_forward_msg / _sync 发送合并转发消息（转发卡片）：
@@ -1850,8 +1888,10 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			}
 			// 插件发消息异步，不阻塞命令 handler 返回
 			go func() {
-				if _, err := sendAdp.SendGroupForwardMsg(groupID, nodes); err != nil {
+				if msgID, err := sendAdp.SendGroupForwardMsg(groupID, nodes); err != nil {
 					log.Warn("插件异步发送群合并转发失败", "plugin", pluginName, "group_id", groupID, "nodes", len(nodes), "err", err)
+				} else {
+					dispatchSentForward("group", groupID, msgID, nodes)
 				}
 			}()
 			return pushOk(L)
@@ -1866,6 +1906,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			if err != nil {
 				return pushResult(L, err)
 			}
+			dispatchSentForward("group", groupID, id, nodes)
 			L.Push(lua.LNumber(id))
 			return 1
 		},
@@ -1876,8 +1917,10 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 				return pushResult(L, fmt.Errorf("合并转发节点不能为空"))
 			}
 			go func() {
-				if _, err := sendAdp.SendPrivateForwardMsg(userID, nodes); err != nil {
+				if msgID, err := sendAdp.SendPrivateForwardMsg(userID, nodes); err != nil {
 					log.Warn("插件异步发送私聊合并转发失败", "plugin", pluginName, "user_id", userID, "nodes", len(nodes), "err", err)
+				} else {
+					dispatchSentForward("private", userID, msgID, nodes)
 				}
 			}()
 			return pushOk(L)
@@ -1892,6 +1935,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			if err != nil {
 				return pushResult(L, err)
 			}
+			dispatchSentForward("private", userID, id, nodes)
 			L.Push(lua.LNumber(id))
 			return 1
 		},
