@@ -331,18 +331,22 @@ MCP（Model Context Protocol，SSE 传输）服务器配置 CRUD，支持运行�
 
 ### Memory V2
 
-Memory V2 以 Postgres 为事实来源，所有条目严格按 ChatArea UUID 隔离；插件结果
-可按 PPID/execution ID 审计。以下接口均需管理员 JWT。
+Social Memory V2.1 以 Postgres 为事实来源，所有条目严格按 ChatArea UUID 和当前
+参与成员隔离；插件结果可按 PPID/execution ID 审计。以下接口均需管理员 JWT。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/memory-v2/status` | 查看 legacy 导入数量与 formation/outbox 队列状态 |
 | GET | `/memory-v2/items` | 按 `chat_area_id/ppid/execution_id/kind/status/limit/offset` 查询 |
-| POST | `/memory-v2/items` | 手工新增 ChatArea fact/episode/state/group_culture/legacy_summary |
+| POST | `/memory-v2/items` | 手工新增 ChatArea fact/profile/episode/relationship/state/group_culture/legacy_summary |
 | GET | `/memory-v2/items/:id/sources` | 查看 ChatRecord、OneBot message、插件 execution 与内容哈希来源 |
 | DELETE | `/memory-v2/items/:id` | 禁用条目并通过 outbox 删除 RAG 索引 |
+| POST | `/memory-v2/items/:id/pin` | 以 `{pinned}` 固定/取消固定；pin 可恢复 dormant 条目 |
+| POST | `/memory-v2/items/:id/correct` | 以 `{content}` 生成纠正版本，旧版本保留为 superseded |
+| GET | `/memory-v2/users/:userID/items?chat_area_id=` | 查看该成员在指定 ChatArea 的画像和经历 |
+| POST | `/memory-v2/evidence/chat-records/:id/forget` | 原文 tombstone 与派生记忆来源级联失效 |
 | GET/PUT | `/memory-v2/policies/:chatAreaID` | 获取/保存 ChatArea policy；`_global` 表示全局默认 |
-| GET/POST | `/memory-v2/persona` | 列出或保存 core / learned_style 人格条目及 candidate/active/disabled 状态 |
+| GET/POST | `/memory-v2/persona` | 列出或保存 core / learned_style / autobiographical 人格条目 |
 | GET | `/memory-v2/plugin-items` | 按 PPID、execution、kind 查询插件记忆 |
 | GET | `/memory-v2/plugin-executions` | 按 ChatArea、PPID、状态查询插件 execution 审计链 |
 | GET | `/memory-v2/plugin-policies` | 列出单插件策略覆盖 |
@@ -354,7 +358,13 @@ Memory V2 以 Postgres 为事实来源，所有条目严格按 ChatArea UUID 隔
 
 Policy 字段：`working_ttl_seconds`（最大 30 天）、`working_window`（1–1000）、
 `formation_threshold`、`idle_formation_seconds`、`plugin_output`（working/none）、
-`plugin_long_term`（explicit/extract）、`enabled`。
+`plugin_long_term`（explicit/extract）、`short_decay_days`（默认 30）、
+`long_decay_days`（默认 200）、`protection_line`（默认 0.5）、
+`dormant_threshold`（默认 0.1）、`dormant_grace_days`（默认 30）和 `enabled`。
+
+召回不会强化 strength；只有新的独立证据会把 strength 重置为 1 并增加
+`reinforcement_count`。低于 dormant 阈值的条目退出 RAG 和模型上下文，但在宽限期
+内仍可审计、纠正或 pin 恢复；只有 pin（`protection=1`）停止衰减。
 
 手工新增条目必须为 `scope=chat_area` 且提供 `chat_area_id`；`state` 必须有
 `expires_at`。全局人格只能通过 `/memory-v2/persona` 管理，聊天事实不能绕过分层
@@ -386,6 +396,10 @@ Prompt 模板 CRUD。
 | `is_active` | bool | 是否激活 |
 | `is_system` | bool | 系统锁定（禁改/删/停用） |
 | `created_at` | time | 创建时间 |
+
+### GET /prompts/preview
+
+编译预览当前静态系统指令。返回不可变内核与已激活 System / Personality / Custom 的 `version`、SHA-256 `hash`、`bytes`、`runes`、近似 `estimated_tokens`、`warnings` 和最终 `content`。会话身份、技能、记忆、知识与当前消息属于每轮动态上下文，不在预览中展开。
 
 ### POST /prompts
 新增 Prompt。**禁止 `type=system`**。
@@ -776,7 +790,7 @@ CronJob 增删改/toggle 后**自动 reload** 调度器（`robfig/cron`，6 字�
 ### PUT /reply-strategy
 更新（不再接受 `strategy` 字段，策略恒为 `relevance`）。
 
-**Body** `UpdateReplyStrategyReq`: `relevance_threshold`（必填）；`bot_name`、`strip_markdown`、`agent_lite`（可选）；`relevance_prompt`（相关性检测自定义提示词，空=默认）、`relevance_model`（相关性检测 Text Provider ID，空=默认）、`relevance_timeout`（相关性判断超时秒，0=默认 10s，范围 1-120）、`judge_fail_policy`（`drop`/`reply`，空=默认 `drop`）。
+**Body** `UpdateReplyStrategyReq`: `relevance_threshold`（必填）；`bot_name`、`strip_markdown`、`agent_lite`（可选）；`relevance_prompt`（相关性检测补充策略，空=仅使用默认；不可替换安全内核和 JSON 契约）、`relevance_model`（相关性检测 Text Provider ID，空=默认）、`relevance_timeout`（相关性判断超时秒，0=默认 10s，范围 1-120）、`judge_fail_policy`（`drop`/`reply`，空=默认 `drop`）。
 
 **data** `ReplyStrategyResp`。
 
@@ -1019,7 +1033,7 @@ Plugin 与 Agent 发送消息时，用 `[CQ:image,file=imgs://<id>]` 引用图�
 
 ### GET /group-mgr/config
 
-群管理配置。**data** `GroupMgrConfigResp`: `enabled`、`llm_review`、`black_min_score`（黑名单语录命中阈值，默认 0.7）、`llm_batch_window`（LLM 判定批窗口秒数，默认 3）、`llm_context_count`（LLM 送审附带各群最近聊天记录条数，默认 20，0=关闭）、`exclude_groups`（排除检测的群 ID 列表）、`llm_prompt`（统一检测提示词）。旧字段 `high_score`/`low_score`/`fallback_score`/`llm_criteria`/`llm_gray_prompt`/`llm_high_risk_prompt`/`white_min_score`/`white_gc_interval_days` 已废弃（白名单语录体系已剔除，列保留兼容不再使用）。
+群管理配置。**data** `GroupMgrConfigResp`: `enabled`、`llm_review`、`black_min_score`（黑名单语录命中阈值，默认 0.7）、`llm_batch_window`（LLM 判定批窗口秒数，默认 3）、`llm_context_count`（LLM 送审附带各群最近聊天记录条数，默认 20，0=关闭）、`exclude_groups`（排除检测的群 ID 列表）、`llm_prompt`（审核补充策略，不替换不可变安全内核、默认政策和 JSON 契约）。旧字段 `high_score`/`low_score`/`fallback_score`/`llm_criteria`/`llm_gray_prompt`/`llm_high_risk_prompt`/`white_min_score`/`white_gc_interval_days` 已废弃（白名单语录体系已剔除，列保留兼容不再使用）。
 
 ### PUT /group-mgr/config
 

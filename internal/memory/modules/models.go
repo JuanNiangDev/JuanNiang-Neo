@@ -20,10 +20,19 @@ type MemoryKind string
 
 const (
 	KindFact          MemoryKind = "fact"
+	KindProfile       MemoryKind = "profile"
 	KindEpisode       MemoryKind = "episode"
+	KindRelationship  MemoryKind = "relationship"
 	KindState         MemoryKind = "state"
 	KindGroupCulture  MemoryKind = "group_culture"
 	KindLegacySummary MemoryKind = "legacy_summary"
+)
+
+type MemoryLayer string
+
+const (
+	LayerShort MemoryLayer = "short"
+	LayerLong  MemoryLayer = "long"
 )
 
 type MemoryStatus string
@@ -33,6 +42,7 @@ const (
 	StatusActive     MemoryStatus = "active"
 	StatusSuperseded MemoryStatus = "superseded"
 	StatusDisabled   MemoryStatus = "disabled"
+	StatusDormant    MemoryStatus = "dormant"
 	StatusExpired    MemoryStatus = "expired"
 )
 
@@ -73,42 +83,56 @@ func (m *JSONMap) Scan(value any) error {
 
 // MemoryItem 是可召回的原子事实、事件或有时效状态。
 type MemoryItem struct {
-	ID                string         `gorm:"primaryKey;type:uuid" json:"id"`
-	Scope             Scope          `gorm:"not null;index:idx_memory_scope_status" json:"scope"`
-	ChatAreaID        string         `gorm:"index" json:"chat_area_id,omitempty"`
-	SubjectUserID     *int64         `gorm:"index" json:"subject_user_id,omitempty"`
-	Kind              MemoryKind     `gorm:"not null;index" json:"kind"`
-	FactKey           string         `gorm:"index" json:"fact_key,omitempty"`
-	Content           string         `gorm:"type:text;not null" json:"content"`
-	Status            MemoryStatus   `gorm:"not null;index:idx_memory_scope_status" json:"status"`
-	Confidence        float64        `gorm:"not null;default:0.5" json:"confidence"`
-	Importance        float64        `gorm:"not null;default:0.5;index" json:"importance"`
-	Version           int            `gorm:"not null;default:1" json:"version"`
-	SupersedesID      string         `gorm:"type:uuid;index" json:"supersedes_id,omitempty"`
-	PluginPPID        string         `gorm:"column:plugin_ppid;index" json:"plugin_ppid,omitempty"`
-	PluginExecutionID string         `gorm:"type:uuid;index" json:"plugin_execution_id,omitempty"`
-	IdempotencyKey    string         `gorm:"index" json:"idempotency_key,omitempty"`
-	Metadata          JSONMap        `gorm:"type:jsonb;default:'{}'" json:"metadata,omitempty"`
-	ValidFrom         *time.Time     `json:"valid_from,omitempty"`
-	ExpiresAt         *time.Time     `gorm:"index" json:"expires_at,omitempty"`
-	LastRecalledAt    *time.Time     `gorm:"index" json:"last_recalled_at,omitempty"`
-	CreatedAt         time.Time      `gorm:"index" json:"created_at"`
-	UpdatedAt         time.Time      `json:"updated_at"`
-	DeletedAt         gorm.DeletedAt `gorm:"index" json:"-"`
+	ID                 string         `gorm:"primaryKey;type:uuid" json:"id"`
+	Scope              Scope          `gorm:"not null;index:idx_memory_scope_status" json:"scope"`
+	ChatAreaID         string         `gorm:"index" json:"chat_area_id,omitempty"`
+	SubjectUserID      *int64         `gorm:"index" json:"subject_user_id,omitempty"`
+	Kind               MemoryKind     `gorm:"not null;index" json:"kind"`
+	Layer              MemoryLayer    `gorm:"not null;default:'long';index" json:"layer"`
+	FactKey            string         `gorm:"index" json:"fact_key,omitempty"`
+	Content            string         `gorm:"type:text;not null" json:"content"`
+	Status             MemoryStatus   `gorm:"not null;index:idx_memory_scope_status" json:"status"`
+	Confidence         float64        `gorm:"not null;default:0.5" json:"confidence"`
+	Importance         float64        `gorm:"not null;default:0.5;index" json:"importance"`
+	Version            int            `gorm:"not null;default:1" json:"version"`
+	SupersedesID       *string        `gorm:"type:uuid;index" json:"supersedes_id,omitempty"`
+	PluginPPID         string         `gorm:"column:plugin_ppid;index" json:"plugin_ppid,omitempty"`
+	PluginExecutionID  *string        `gorm:"type:uuid;index" json:"plugin_execution_id,omitempty"`
+	IdempotencyKey     string         `gorm:"index" json:"idempotency_key,omitempty"`
+	Metadata           JSONMap        `gorm:"type:jsonb;default:'{}'" json:"metadata,omitempty"`
+	Strength           float64        `gorm:"not null;default:1;index" json:"strength"`
+	EffectiveStrength  float64        `gorm:"-" json:"effective_strength"`
+	StrengthUpdatedAt  time.Time      `gorm:"index" json:"strength_updated_at"`
+	DecayDays          int            `gorm:"not null;default:200" json:"decay_days"`
+	Protection         float64        `gorm:"not null;default:0" json:"protection"`
+	ReinforcementCount int            `gorm:"not null;default:0" json:"reinforcement_count"`
+	PinnedAt           *time.Time     `gorm:"index" json:"pinned_at,omitempty"`
+	DormantAt          *time.Time     `gorm:"index" json:"dormant_at,omitempty"`
+	GraceExpiresAt     *time.Time     `gorm:"index" json:"grace_expires_at,omitempty"`
+	ValidFrom          *time.Time     `json:"valid_from,omitempty"`
+	ExpiresAt          *time.Time     `gorm:"index" json:"expires_at,omitempty"`
+	LastRecalledAt     *time.Time     `gorm:"index" json:"last_recalled_at,omitempty"`
+	CreatedAt          time.Time      `gorm:"index" json:"created_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
+	DeletedAt          gorm.DeletedAt `gorm:"index" json:"-"`
 }
 
 func (MemoryItem) TableName() string { return "memory_items" }
 
 // MemorySource 保存原子记忆的可审计来源，不复制插件完整输出。
 type MemorySource struct {
-	ID                string    `gorm:"primaryKey;type:uuid" json:"id"`
-	MemoryItemID      string    `gorm:"type:uuid;not null;index" json:"memory_item_id"`
-	ChatRecordID      *int64    `gorm:"index" json:"chat_record_id,omitempty"`
-	OneBotMessageID   string    `gorm:"index" json:"onebot_message_id,omitempty"`
-	PluginExecutionID string    `gorm:"type:uuid;index" json:"plugin_execution_id,omitempty"`
-	SourceTime        time.Time `gorm:"index" json:"source_time"`
-	ContentHash       string    `gorm:"not null;index" json:"content_hash"`
-	CreatedAt         time.Time `json:"created_at"`
+	ID                string     `gorm:"primaryKey;type:uuid" json:"id"`
+	MemoryItemID      string     `gorm:"type:uuid;not null;index" json:"memory_item_id"`
+	ChatRecordID      *int64     `gorm:"index" json:"chat_record_id,omitempty"`
+	OneBotMessageID   string     `gorm:"index" json:"onebot_message_id,omitempty"`
+	PluginExecutionID *string    `gorm:"type:uuid;index" json:"plugin_execution_id,omitempty"`
+	SourceType        string     `gorm:"not null;default:'conversation';index" json:"source_type"`
+	SourceTime        time.Time  `gorm:"index" json:"source_time"`
+	ContentHash       string     `gorm:"not null;index" json:"content_hash"`
+	RevokedAt         *time.Time `gorm:"index" json:"revoked_at,omitempty"`
+	RevokedByUserID   *int64     `gorm:"index" json:"revoked_by_user_id,omitempty"`
+	RevokeReason      string     `json:"revoke_reason,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
 }
 
 func (MemorySource) TableName() string { return "memory_sources" }
@@ -201,6 +225,11 @@ type MemoryPolicy struct {
 	IdleFormationSeconds int64     `gorm:"not null;default:120" json:"idle_formation_seconds"`
 	PluginOutput         string    `gorm:"not null;default:'working'" json:"plugin_output"`
 	PluginLongTerm       string    `gorm:"not null;default:'explicit'" json:"plugin_long_term"`
+	ShortDecayDays       int       `gorm:"not null;default:30" json:"short_decay_days"`
+	LongDecayDays        int       `gorm:"not null;default:200" json:"long_decay_days"`
+	ProtectionLine       float64   `gorm:"not null;default:0.5" json:"protection_line"`
+	DormantThreshold     float64   `gorm:"not null;default:0.1" json:"dormant_threshold"`
+	DormantGraceDays     int       `gorm:"not null;default:30" json:"dormant_grace_days"`
 	Enabled              bool      `gorm:"not null;default:true" json:"enabled"`
 	CreatedAt            time.Time `json:"created_at"`
 	UpdatedAt            time.Time `json:"updated_at"`
@@ -231,7 +260,7 @@ type PluginExecution struct {
 	TriggerUserID     *int64     `gorm:"index" json:"trigger_user_id,omitempty"`
 	TriggerMessageID  string     `gorm:"index" json:"trigger_message_id,omitempty"`
 	Entry             string     `gorm:"not null;index" json:"entry"`
-	ParentExecutionID string     `gorm:"type:uuid;index" json:"parent_execution_id,omitempty"`
+	ParentExecutionID *string    `gorm:"type:uuid;index" json:"parent_execution_id,omitempty"`
 	Status            string     `gorm:"not null;index" json:"status"`
 	StartedAt         time.Time  `gorm:"not null" json:"started_at"`
 	FinishedAt        *time.Time `json:"finished_at,omitempty"`
@@ -277,13 +306,14 @@ type PluginMemoryProposal struct {
 
 // RecallRequest 强制消费者提供作用域、预算和截止时间。
 type RecallRequest struct {
-	ChatAreaID    string
-	CurrentUserID int64
-	Query         string
-	Consumer      Consumer
-	AllowedKinds  []MemoryKind
-	TokenBudget   int
-	Timeout       time.Duration
+	ChatAreaID         string
+	CurrentUserID      int64
+	ParticipantUserIDs []int64
+	Query              string
+	Consumer           Consumer
+	AllowedKinds       []MemoryKind
+	TokenBudget        int
+	Timeout            time.Duration
 }
 
 type RecallEntry struct {
@@ -293,6 +323,9 @@ type RecallEntry struct {
 	Source     string
 	Confidence float64
 	Importance float64
+	Strength   float64
+	Protected  bool
+	Pinned     bool
 	Score      float64
 	ExpiresAt  *time.Time
 }
@@ -319,12 +352,14 @@ type MigrationStatus struct {
 }
 
 type FormationProposal struct {
-	Action        string     `json:"action"`
-	Kind          MemoryKind `json:"kind"`
-	FactKey       string     `json:"fact_key"`
-	Content       string     `json:"content"`
-	SubjectUserID *int64     `json:"subject_user_id,omitempty"`
-	Confidence    float64    `json:"confidence"`
-	Importance    float64    `json:"importance"`
-	TTLSeconds    int64      `json:"ttl_seconds,omitempty"`
+	Action        string      `json:"action"`
+	Kind          MemoryKind  `json:"kind"`
+	Layer         MemoryLayer `json:"layer,omitempty"`
+	FactKey       string      `json:"fact_key"`
+	Content       string      `json:"content"`
+	SourceRefs    []string    `json:"source_refs,omitempty"`
+	SubjectUserID *int64      `json:"subject_user_id,omitempty"`
+	Confidence    float64     `json:"confidence"`
+	Importance    float64     `json:"importance"`
+	TTLSeconds    int64       `json:"ttl_seconds,omitempty"`
 }

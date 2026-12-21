@@ -182,14 +182,14 @@
             </template>
           </v-card-item>
           <v-card-text>
-            <div class="text-caption text-medium-emphasis mb-2">统一检测提示词：LLM 批量判定黑白名单（RAG 均未命中时使用）</div>
+            <div class="text-caption text-medium-emphasis mb-2">审核补充策略：用于增加群级审核范围与示例；不可变安全内核、默认政策和 JSON 契约始终保留</div>
             <v-textarea
               v-model="form.llm_prompt"
               :readonly="!promptEditing"
               :rows="22"
               auto-grow
               :bg-color="promptEditing ? 'surface-variant' : undefined"
-              :hint="promptEditing ? '修改后点击右上角「保存」' : '点击右上角「编辑」后可修改'"
+              :hint="promptEditing ? '填写补充策略后点击右上角「保存」；留空使用默认政策' : '点击右上角「编辑」后可修改补充策略'"
               persistent-hint
             />
           </v-card-text>
@@ -711,7 +711,7 @@ function buildConfigReq() {
   }
 }
 
-// ---------- 提示词设置（统一检测提示词） ----------
+// ---------- 提示词设置（审核补充策略） ----------
 const promptEditing = ref(false)
 function startEditPrompt() {
   if (promptEditing.value) {

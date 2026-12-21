@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"JuanNiang-Neo/internal/adapter"
@@ -112,17 +113,23 @@ type MemoryContextMiddleware struct {
 
 func (m *MemoryContextMiddleware) BeforeAgent(ctx context.Context, runCtx *adk.ChatModelAgentContext) (context.Context, *adk.ChatModelAgentContext, error) {
 	sc := GetMsgSessionCtx(ctx)
-	if m == nil || m.h == nil || m.h.MemoryV2 == nil || sc == nil || sc.ChatAreaID == "" || !m.h.memoryV2Active(sc.ChatAreaID) {
+	if sc == nil {
 		return ctx, runCtx, nil
 	}
-	bundle, err := m.h.MemoryV2.Service.Recall(ctx, modules.RecallRequest{
-		ChatAreaID: sc.ChatAreaID, CurrentUserID: msgUserID(ctx), Query: sc.MemoryQuery,
-		Consumer: modules.ConsumerAgent, TokenBudget: 1400, Timeout: 1500 * time.Millisecond,
-	})
-	if err == nil {
-		if memoryContext := recallBundleText(bundle); memoryContext != "" {
-			runCtx.Instruction += "\n\n" + memoryContext
+	memoryContext := ""
+	if m != nil && m.h != nil && m.h.MemoryV2 != nil && sc.ChatAreaID != "" && m.h.memoryV2Active(sc.ChatAreaID) {
+		bundle, err := m.h.MemoryV2.Service.Recall(ctx, modules.RecallRequest{
+			ChatAreaID: sc.ChatAreaID, CurrentUserID: msgUserID(ctx), Query: sc.MemoryQuery,
+			Consumer: modules.ConsumerAgent, TokenBudget: 1400, Timeout: 1500 * time.Millisecond,
+		})
+		if err == nil {
+			memoryContext = recallBundleText(bundle)
 		}
+	}
+	if strings.Contains(runCtx.Instruction, memoryContextMarker) {
+		runCtx.Instruction = strings.Replace(runCtx.Instruction, memoryContextMarker, memoryContext, 1)
+	} else if memoryContext != "" {
+		runCtx.Instruction += "\n\n" + memoryContext
 	}
 	return ctx, runCtx, nil
 }

@@ -58,6 +58,10 @@ func RegisterRoutes(h *server.Hertz, svc *service.Service) {
 	api.POST("/memory-v2/items", auth, svc.AddMemoryV2Item)
 	api.GET("/memory-v2/items/:id/sources", auth, svc.ListMemoryV2Sources)
 	api.DELETE("/memory-v2/items/:id", auth, svc.DisableMemoryV2Item)
+	api.POST("/memory-v2/items/:id/pin", auth, svc.PinMemoryV2Item)
+	api.POST("/memory-v2/items/:id/correct", auth, svc.CorrectMemoryV2Item)
+	api.GET("/memory-v2/users/:userID/items", auth, svc.ListUserMemoryV2Items)
+	api.POST("/memory-v2/evidence/chat-records/:id/forget", auth, svc.ForgetMemoryV2Evidence)
 	api.GET("/memory-v2/policies/:chatAreaID", auth, svc.GetMemoryV2Policy)
 	api.PUT("/memory-v2/policies/:chatAreaID", auth, svc.SaveMemoryV2Policy)
 	api.GET("/memory-v2/persona", auth, svc.ListMemoryV2Persona)
@@ -73,6 +77,7 @@ func RegisterRoutes(h *server.Hertz, svc *service.Service) {
 
 	// Prompts
 	api.GET("/prompts", auth, svc.ListPrompts)
+	api.GET("/prompts/preview", auth, svc.PreviewPrompt)
 	api.POST("/prompts", auth, svc.AddPrompt)
 	api.PUT("/prompts/:id", auth, svc.UpdatePrompt)
 	api.DELETE("/prompts/:id", auth, svc.DeletePrompt)

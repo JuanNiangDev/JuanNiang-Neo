@@ -4,7 +4,10 @@
       <div class="page-title">Prompt 管理</div>
       <div class="page-subtitle">管理 System / Personality / Custom Prompt</div>
     </div>
-    <div class="d-flex justify-end mb-4"><v-btn color="primary" prepend-icon="mdi-plus" @click="openAdd">新增 Prompt</v-btn></div>
+    <div class="d-flex justify-end ga-2 mb-4">
+      <v-btn variant="tonal" prepend-icon="mdi-code-json" :loading="previewLoading" @click="openPreview">编译预览</v-btn>
+      <v-btn color="primary" prepend-icon="mdi-plus" @click="openAdd">新增 Prompt</v-btn>
+    </div>
     <v-data-table :headers="headers" :items="items" :loading="loading">
       <template #item.name="{ item }">
         <span>{{ displayName(item) }}</span>
@@ -117,6 +120,28 @@
       </v-card>
     </v-dialog>
 
+    <v-dialog v-model="previewDialog" max-width="1100">
+      <v-card rounded="lg">
+        <v-card-title class="d-flex align-center justify-space-between pa-4">
+          <span>静态系统指令编译预览</span>
+          <v-btn icon="mdi-close" size="small" variant="text" @click="previewDialog = false" />
+        </v-card-title>
+        <v-divider />
+        <v-card-text v-if="preview" class="pa-4">
+          <div class="d-flex flex-wrap ga-2 mb-3">
+            <v-chip size="small" variant="tonal">版本 {{ preview.version }}</v-chip>
+            <v-chip size="small" variant="tonal">约 {{ preview.estimated_tokens }} tokens</v-chip>
+            <v-chip size="small" variant="tonal">{{ preview.runes }} 字符 / {{ preview.bytes }} bytes</v-chip>
+          </div>
+          <div class="text-caption text-medium-emphasis mb-3 text-break">SHA-256 {{ preview.hash }}</div>
+          <v-alert v-for="warning in preview.warnings" :key="warning" type="warning" variant="tonal" density="compact" class="mb-2">{{ warning }}</v-alert>
+          <v-alert v-if="preview.warnings.length === 0" type="success" variant="tonal" density="compact" class="mb-3">未发现常见长度、占位符或规则冲突。</v-alert>
+          <v-textarea :model-value="preview.content" readonly auto-grow rows="18" variant="outlined" class="prompt-preview-source" />
+          <div class="text-caption text-medium-emphasis">该预览包含不可变内核和已激活的 System / Personality / Custom；会话身份、技能、记忆和知识属于每轮动态上下文，不在此处展开。</div>
+        </v-card-text>
+      </v-card>
+    </v-dialog>
+
     <v-dialog v-model="deleteDialog" max-width="400">
       <v-card rounded="lg"><v-card-title>确认删除</v-card-title><v-card-text>确定要删除此 Prompt 吗？</v-card-text>
         <v-card-actions><v-spacer /><v-btn variant="text" @click="deleteDialog = false">取消</v-btn><v-btn color="error" variant="tonal" @click="handleDelete" :loading="deleting">删除</v-btn></v-card-actions></v-card>
@@ -126,7 +151,7 @@
 
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted } from 'vue'
-import { promptApi, type PromptResp, type AddPromptReq } from '@/api'
+import { promptApi, type PromptResp, type AddPromptReq, type PromptPreviewResp } from '@/api'
 import { useToastStore } from '@/stores/toast'
 
 const toastStore = useToastStore()
@@ -138,6 +163,9 @@ const deleteDialog = ref(false)
 const editing = ref<string | null>(null)
 const saving = ref(false)
 const deleting = ref(false)
+const previewLoading = ref(false)
+const previewDialog = ref(false)
+const preview = ref<PromptPreviewResp | null>(null)
 const deleteTarget = ref<PromptResp | null>(null)
 const editorRef = ref<HTMLTextAreaElement | null>(null)
 const lineNumbersRef = ref<HTMLDivElement | null>(null)
@@ -196,6 +224,18 @@ async function fetch() {
   try { items.value = (await promptApi.list()).data.data }
   catch { toastStore.error('获取失败') }
   finally { loading.value = false }
+}
+
+async function openPreview() {
+  previewLoading.value = true
+  try {
+    preview.value = (await promptApi.preview()).data.data
+    previewDialog.value = true
+  } catch {
+    toastStore.error('编译预览失败')
+  } finally {
+    previewLoading.value = false
+  }
 }
 
 function openView(item: PromptResp) {
@@ -365,6 +405,12 @@ onMounted(fetch)
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.prompt-preview-source :deep(textarea) {
+  font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', 'Monaco', monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
 }
 
 .prompt-detail-card :deep(.left-panel) {

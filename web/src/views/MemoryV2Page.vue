@@ -31,6 +31,11 @@
           <v-col cols="6" md="2"><v-text-field v-model.number="policy.idle_formation_seconds" label="空闲形成（秒）" type="number" /></v-col>
           <v-col cols="6" md="2"><v-select v-model="policy.plugin_output" label="插件输出" :items="['working', 'none']" /></v-col>
           <v-col cols="6" md="2"><v-select v-model="policy.plugin_long_term" label="插件长期" :items="['explicit', 'extract']" /></v-col>
+          <v-col cols="6" md="2"><v-text-field v-model.number="policy.short_decay_days" label="短期衰减（天）" type="number" /></v-col>
+          <v-col cols="6" md="2"><v-text-field v-model.number="policy.long_decay_days" label="长期衰减（天）" type="number" /></v-col>
+          <v-col cols="6" md="2"><v-text-field v-model.number="policy.protection_line" label="保护线" type="number" step="0.05" /></v-col>
+          <v-col cols="6" md="2"><v-text-field v-model.number="policy.dormant_threshold" label="残片阈值" type="number" step="0.01" /></v-col>
+          <v-col cols="6" md="2"><v-text-field v-model.number="policy.dormant_grace_days" label="残片宽限（天）" type="number" /></v-col>
         </v-row>
         <div class="d-flex flex-wrap ga-2">
           <v-switch v-model="policy.enabled" label="启用 Memory V2" color="primary" hide-details />
@@ -54,19 +59,32 @@
         </v-row>
         <v-row v-if="showAdd" dense class="mb-3">
           <v-col cols="12" md="2"><v-select v-model="draft.kind" label="kind" :items="kinds" /></v-col>
+          <v-col cols="12" md="2"><v-select v-model="draft.layer" label="layer" :items="['short', 'long']" /></v-col>
+          <v-col cols="12" md="2"><v-text-field v-model.number="draft.subject_user_id" clearable label="成员 QQ（可选）" type="number" /></v-col>
           <v-col cols="12" md="2"><v-text-field v-model="draft.fact_key" label="fact_key" /></v-col>
-          <v-col cols="12" md="6"><v-text-field v-model="draft.content" label="内容（最多 500 字）" /></v-col>
+          <v-col cols="12" md="3"><v-text-field v-model="draft.content" label="内容（最多 500 字）" /></v-col>
           <v-col cols="12" md="2"><v-btn block color="primary" @click="addItem">新增</v-btn></v-col>
         </v-row>
+        <v-row dense class="mb-3">
+          <v-col cols="12" md="3"><v-text-field v-model.number="evidenceRecordId" clearable label="ChatRecord 证据 ID" type="number" hide-details /></v-col>
+          <v-col cols="12" md="7"><v-text-field v-model="evidenceForgetReason" label="遗忘原因（审计）" hide-details /></v-col>
+          <v-col cols="12" md="2"><v-btn block variant="tonal" color="warning" :disabled="!evidenceRecordId" @click="forgetEvidence">撤销原文证据</v-btn></v-col>
+        </v-row>
         <v-table density="compact">
-          <thead><tr><th>kind / 状态</th><th>内容</th><th>来源</th><th>版本</th><th></th></tr></thead>
+          <thead><tr><th>kind / 层 / 状态</th><th>成员</th><th>内容</th><th>强度</th><th>来源</th><th>版本</th><th></th></tr></thead>
           <tbody>
             <tr v-for="item in items" :key="item.id">
-              <td><v-chip size="x-small">{{ item.kind }}</v-chip> <v-chip size="x-small" :color="item.status === 'active' ? 'success' : undefined">{{ item.status }}</v-chip></td>
+              <td><v-chip size="x-small">{{ item.kind }}</v-chip> <v-chip size="x-small">{{ item.layer }}</v-chip> <v-chip size="x-small" :color="item.status === 'active' ? 'success' : item.status === 'dormant' ? 'warning' : undefined">{{ item.status }}</v-chip></td>
+              <td class="text-caption">{{ item.subject_user_id || '群级' }}</td>
               <td style="max-width: 520px">{{ item.content }}</td>
+              <td class="text-caption">{{ item.effective_strength.toFixed(2) }}<br />{{ item.pinned_at ? 'pinned' : `×${item.reinforcement_count}` }}</td>
               <td class="text-caption">{{ item.plugin_ppid || 'agent/admin' }}<br />{{ item.plugin_execution_id || '' }}</td>
               <td>v{{ item.version }}</td>
-              <td><v-btn v-if="item.status === 'active'" icon="mdi-cancel" size="x-small" variant="text" color="error" @click="disableItem(item.id)" /></td>
+              <td class="text-no-wrap">
+                <v-btn v-if="item.status === 'active' || item.status === 'dormant'" :icon="item.pinned_at ? 'mdi-pin-off' : 'mdi-pin'" size="x-small" variant="text" @click="togglePin(item)" />
+                <v-btn v-if="item.status === 'active' || item.status === 'dormant'" icon="mdi-pencil" size="x-small" variant="text" @click="correctItem(item)" />
+                <v-btn v-if="item.status === 'active'" icon="mdi-cancel" size="x-small" variant="text" color="error" @click="disableItem(item.id)" />
+              </td>
             </tr>
           </tbody>
         </v-table>
@@ -122,7 +140,7 @@
           <v-card-title>核心人格 / 表达风格</v-card-title>
           <v-card-text>
             <v-row dense>
-              <v-col cols="12" md="3"><v-select v-model="personaDraft.layer" :items="['core', 'learned_style']" label="层" /></v-col>
+              <v-col cols="12" md="3"><v-select v-model="personaDraft.layer" :items="['core', 'learned_style', 'autobiographical']" label="层" /></v-col>
               <v-col cols="12" md="7"><v-text-field v-model="personaDraft.content" label="人格或抽象表达风格" /></v-col>
               <v-col cols="12" md="2"><v-btn block color="primary" @click="savePersona">新增</v-btn></v-col>
             </v-row>
@@ -162,13 +180,15 @@ const pluginPolicies = ref<PluginMemoryV2Policy[]>([])
 const pluginExecutions = ref<any[]>([])
 const migrationStatus = ref<any>(null)
 const showAdd = ref(false)
-const kinds = ['fact', 'episode', 'state', 'group_culture', 'legacy_summary']
-const statuses = ['candidate', 'active', 'superseded', 'disabled', 'expired']
+const evidenceRecordId = ref<number | null>(null)
+const evidenceForgetReason = ref('用户要求忘记原话')
+const kinds = ['fact', 'profile', 'episode', 'relationship', 'state', 'group_culture', 'legacy_summary']
+const statuses = ['candidate', 'active', 'superseded', 'disabled', 'dormant', 'expired']
 const filters = ref({ kind: '', status: '', ppid: '', execution_id: '' })
-const draft = ref({ kind: 'fact', fact_key: '', content: '' })
+const draft = ref<{kind: string; layer: 'short' | 'long'; subject_user_id: number | null; fact_key: string; content: string}>({ kind: 'fact', layer: 'long', subject_user_id: null, fact_key: '', content: '' })
 const personaDraft = ref<PersonaV2Item>({ layer: 'core', content: '', status: 'active', confidence: 1, source: 'admin' })
 const pluginPolicyDraft = ref<PluginMemoryV2Policy>({ plugin_ppid: '', output: 'working', long_term: 'explicit' })
-const policy = ref<MemoryV2Policy>({ working_ttl_seconds: 604800, working_window: 100, formation_threshold: 20, idle_formation_seconds: 120, plugin_output: 'working', plugin_long_term: 'explicit', enabled: true })
+const policy = ref<MemoryV2Policy>({ working_ttl_seconds: 604800, working_window: 100, formation_threshold: 20, idle_formation_seconds: 120, short_decay_days: 30, long_decay_days: 200, protection_line: .5, dormant_threshold: .1, dormant_grace_days: 30, plugin_output: 'working', plugin_long_term: 'explicit', enabled: true })
 
 async function loadAreas() {
   const list = (await chatAreaApi.list()).data.data || []
@@ -195,8 +215,11 @@ async function refresh() {
   } catch (e: any) { toast.error(e?.message || '加载失败') } finally { loading.value = false }
 }
 async function savePolicy() { try { await memoryV2Api.savePolicy(chatAreaId.value, policy.value); toast.success('策略已保存') } catch { toast.error('策略保存失败') } }
-async function addItem() { try { await memoryV2Api.add({ scope: 'chat_area', chat_area_id: chatAreaId.value, kind: draft.value.kind, fact_key: draft.value.fact_key, content: draft.value.content, confidence: 1, importance: .5 }); draft.value.content = ''; await loadItems() } catch { toast.error('新增失败') } }
+async function addItem() { try { await memoryV2Api.add({ scope: 'chat_area', chat_area_id: chatAreaId.value, kind: draft.value.kind, layer: draft.value.layer, subject_user_id: draft.value.subject_user_id || undefined, fact_key: draft.value.fact_key, content: draft.value.content, confidence: 1, importance: .5 }); draft.value.content = ''; await loadItems() } catch { toast.error('新增失败') } }
 async function disableItem(id: string) { try { await memoryV2Api.disable(id); await loadItems() } catch { toast.error('禁用失败') } }
+async function togglePin(item: MemoryV2Item) { try { await memoryV2Api.pin(item.id, !item.pinned_at); await loadItems() } catch { toast.error('更新 pin 失败') } }
+async function correctItem(item: MemoryV2Item) { const content = window.prompt('输入纠正后的内容；旧版本会保留为 superseded', item.content); if (!content || content.trim() === item.content.trim()) return; try { await memoryV2Api.correct(item.id, content.trim()); toast.success('已生成纠正版本'); await loadItems() } catch { toast.error('纠正失败') } }
+async function forgetEvidence() { if (!evidenceRecordId.value || !confirm('这会清空原文并级联撤销仅由该原文支持的派生记忆，确认继续？')) return; try { await memoryV2Api.forgetEvidence(evidenceRecordId.value, evidenceForgetReason.value); toast.success('原文证据已撤销'); evidenceRecordId.value = null; await loadItems() } catch { toast.error('撤销证据失败') } }
 async function savePersona() { try { await memoryV2Api.savePersona(personaDraft.value); personaDraft.value.content = ''; await refresh() } catch { toast.error('人格保存失败') } }
 async function savePluginPolicy(item: PluginMemoryV2Policy) { if (!item.plugin_ppid.trim()) { toast.error('请输入插件 PPID'); return }; try { await memoryV2Api.savePluginPolicy(item.plugin_ppid.trim(), item); pluginPolicyDraft.value = { plugin_ppid: '', output: 'working', long_term: 'explicit' }; toast.success('插件策略已保存'); await refresh() } catch { toast.error('插件策略保存失败') } }
 async function retryOutbox(id: string) { try { await memoryV2Api.retryOutbox(id); toast.success('Outbox 已重新排队'); await refresh() } catch { toast.error('Outbox 重试失败') } }

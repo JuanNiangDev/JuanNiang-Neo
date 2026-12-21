@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 
+	agentprompt "JuanNiang-Neo/internal/agent/prompt"
+
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -20,7 +22,7 @@ func preserveCurrentTurnFinalize(_ context.Context, original []*schema.Message, 
 	if summary != nil && strings.TrimSpace(summary.Content) != "" {
 		result = append(result, &schema.Message{
 			Role:    schema.User,
-			Content: "<RUNTIME_SUMMARY read_only=\"true\">\n" + strings.TrimSpace(summary.Content) + "\n</RUNTIME_SUMMARY>",
+			Content: agentprompt.ReadOnlyEvidenceBlock("runtime_summary", "eino_summarization", []string{summary.Content}),
 		})
 	}
 	start := -1

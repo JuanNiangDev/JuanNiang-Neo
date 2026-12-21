@@ -27,9 +27,16 @@ func (h *HagoCenter) RecordExecution(ctx context.Context, execution pluggin.Plug
 		ID: execution.ID, PluginPPID: execution.PluginPPID, PluginName: execution.PluginName,
 		PluginVersion: execution.PluginVersion, TriggerChatAreaID: execution.TriggerChatAreaID,
 		TriggerUserID: userID, TriggerMessageID: messageIDString(execution.TriggerMessageID),
-		Entry: execution.Entry, ParentExecutionID: execution.ParentExecutionID,
+		Entry: execution.Entry, ParentExecutionID: optionalString(execution.ParentExecutionID),
 		Status: execution.Status, StartedAt: execution.StartedAt, FinishedAt: execution.FinishedAt,
 	})
+}
+
+func optionalString(value string) *string {
+	if value == "" {
+		return nil
+	}
+	return &value
 }
 
 func (h *HagoCenter) RecordOutput(ctx context.Context, output pluggin.PluginOutput) error {
