@@ -1898,6 +1898,9 @@ func (s *Service) GetDailyTokenUsage(ctx context.Context, c *app.RequestContext)
 // ====================================================================
 
 func (s *Service) GetShortTermMemoryConfig(ctx context.Context, c *app.RequestContext) {
+	c.Header("Deprecation", "true")
+	c.Header("Sunset", "Wed, 20 Jan 2027 00:00:00 GMT")
+	c.Header("Link", `</api/v1/memory-v2/items>; rel="successor-version"`)
 	m, err := s.DAO.ShortTermMemory.GetOrCreate(ctx, c.Param("chatAreaID"))
 	if err != nil {
 		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
@@ -1907,6 +1910,8 @@ func (s *Service) GetShortTermMemoryConfig(ctx context.Context, c *app.RequestCo
 }
 
 func (s *Service) UpdateShortTermMemoryConfig(ctx context.Context, c *app.RequestContext) {
+	c.Header("Deprecation", "true")
+	c.Header("Sunset", "Wed, 20 Jan 2027 00:00:00 GMT")
 	chatAreaID := c.Param("chatAreaID")
 	m, err := s.DAO.ShortTermMemory.GetOrCreate(ctx, chatAreaID)
 	if err != nil {
@@ -1937,6 +1942,8 @@ func (s *Service) UpdateShortTermMemoryConfig(ctx context.Context, c *app.Reques
 }
 
 func (s *Service) GetLongTermMemoryConfig(ctx context.Context, c *app.RequestContext) {
+	c.Header("Deprecation", "true")
+	c.Header("Sunset", "Wed, 20 Jan 2027 00:00:00 GMT")
 	m, err := s.DAO.LongTermMemory.GetOrCreate(ctx, c.Param("chatAreaID"))
 	if err != nil {
 		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
@@ -1946,6 +1953,8 @@ func (s *Service) GetLongTermMemoryConfig(ctx context.Context, c *app.RequestCon
 }
 
 func (s *Service) UpdateLongTermMemoryConfig(ctx context.Context, c *app.RequestContext) {
+	c.Header("Deprecation", "true")
+	c.Header("Sunset", "Wed, 20 Jan 2027 00:00:00 GMT")
 	chatAreaID := c.Param("chatAreaID")
 	m, err := s.DAO.LongTermMemory.GetOrCreate(ctx, chatAreaID)
 	if err != nil {
@@ -2903,6 +2912,8 @@ func (s *Service) SyncKnowledgeVectorStream(ctx context.Context, c *app.RequestC
 // 全部 LongTermMemItem 按 50 条一批 BatchUpsert（幂等），补齐 Compact 双写之前
 // 的历史记忆。RAG 未启用返回明确提示（不静默）。
 func (s *Service) SyncMemoryRAG(ctx context.Context, c *app.RequestContext) {
+	c.Header("Deprecation", "true")
+	c.Header("Sunset", "Wed, 20 Jan 2027 00:00:00 GMT")
 	if s.RAGClient == nil {
 		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, map[string]any{
 			"ready": false, "synced": 0, "failed": 0, "total": 0,
@@ -2955,6 +2966,8 @@ func (s *Service) SyncMemoryRAG(ctx context.Context, c *app.RequestContext) {
 // SyncMemoryRAGStream 全量同步长期记忆向量（SSE 流式）：每批推送进度，
 // 记忆量大时避免单次 HTTP 请求超时。GET /memory/sync-rag/stream
 func (s *Service) SyncMemoryRAGStream(ctx context.Context, c *app.RequestContext) {
+	c.Header("Deprecation", "true")
+	c.Header("Sunset", "Wed, 20 Jan 2027 00:00:00 GMT")
 	if s.RAGClient == nil {
 		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, map[string]any{
 			"ready": false, "message": "RAG 未启用，无法同步记忆向量",

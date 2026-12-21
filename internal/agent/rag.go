@@ -24,6 +24,11 @@ import (
 // 5 分钟 TTL 足够，避免每次消息都全量 SELECT id。
 const memoryRagSetTTL = 5 * time.Minute
 
+type memoryRagSetCache struct {
+	items map[uuid.UUID]string
+	at    time.Time
+}
+
 // knowledgeRagTagSet 返回知识候选集（懒构建 + 缓存，知识变更时由
 // InvalidateKnowledgeLRU 同步失效；构建失败返回 false → 调用方降级）。
 func (h *HagoCenter) knowledgeRagTagSet(ctx context.Context) (map[uuid.UUID]string, bool) {
@@ -56,16 +61,19 @@ func (h *HagoCenter) invalidateKnowledgeRagSet() {
 }
 
 // memoryRagTagSet 返回记忆候选集（TTL 缓存；构建失败返回 false → 调用方降级）。
-func (h *HagoCenter) memoryRagTagSet(ctx context.Context) (map[uuid.UUID]string, bool) {
-	h.memoryRagSetMu.RLock()
-	cached, at := h.memoryRagSet, h.memoryRagSetAt
-	h.memoryRagSetMu.RUnlock()
-	if cached != nil && time.Since(at) < memoryRagSetTTL {
-		return cached, true
+func (h *HagoCenter) memoryRagTagSet(ctx context.Context, areaID string) (map[uuid.UUID]string, bool) {
+	if areaID == "" {
+		return nil, false
 	}
-	ids, err := h.DAO.LongTermMemItem.ListAllIDs(ctx)
+	h.memoryRagSetMu.RLock()
+	cached, ok := h.memoryRagSets[areaID]
+	h.memoryRagSetMu.RUnlock()
+	if ok && cached.items != nil && time.Since(cached.at) < memoryRagSetTTL {
+		return cached.items, true
+	}
+	ids, err := h.DAO.LongTermMemItem.ListIDsByChatArea(ctx, areaID)
 	if err != nil {
-		log.Warn("记忆 RAG 候选集构建失败，降级", "err", err)
+		log.Warn("记忆 RAG 候选集构建失败，降级", "area_id", areaID, "err", err)
 		return nil, false
 	}
 	set := make(map[uuid.UUID]string, len(ids))
@@ -73,8 +81,10 @@ func (h *HagoCenter) memoryRagTagSet(ctx context.Context) (map[uuid.UUID]string,
 		set[ragtag.Memory(id)] = id
 	}
 	h.memoryRagSetMu.Lock()
-	h.memoryRagSet = set
-	h.memoryRagSetAt = time.Now()
+	if h.memoryRagSets == nil {
+		h.memoryRagSets = make(map[string]memoryRagSetCache)
+	}
+	h.memoryRagSets[areaID] = memoryRagSetCache{items: set, at: time.Now()}
 	h.memoryRagSetMu.Unlock()
 	return set, true
 }
@@ -210,12 +220,12 @@ func topRAGHitScore(hits []caller.SearchHit, owner map[uuid.UUID]string) (float6
 
 // tryMemoryRAGRecall 长期记忆语义召回：命中按 RAG 分数排序返回内容。
 // 返回 (内容列表, 是否走了 RAG 路径)。降级链由调用方（memoryRecall）负责。
-func (h *HagoCenter) tryMemoryRAGRecall(ctx context.Context, query string) ([]string, bool) {
+func (h *HagoCenter) tryMemoryRAGRecall(ctx context.Context, areaID, query string) ([]string, bool) {
 	cli := h.RAGClient.Load()
 	if cli == nil {
 		return nil, false // RAG 未配置：调用方静默走 pg_trgm 降级
 	}
-	owned, ok := h.memoryRagTagSet(ctx)
+	owned, ok := h.memoryRagTagSet(ctx, areaID)
 	if !ok || len(owned) == 0 {
 		log.Info("记忆检索: 方式=RAG不可用", "query", headText(query, 20), "reason", "候选集为空（无记忆条目）", "degrade", "pg_trgm")
 		return nil, false
@@ -241,7 +251,7 @@ func (h *HagoCenter) tryMemoryRAGRecall(ctx context.Context, query string) ([]st
 		log.Info("记忆检索: 方式=RAG无命中", "query", headText(query, 20), "reason", "命中 tag 未在候选集（脏向量/双删残留）", "degrade", "pg_trgm")
 		return nil, false
 	}
-	items, err := h.DAO.LongTermMemItem.GetByIDs(ctx, ids)
+	items, err := h.DAO.LongTermMemItem.GetByIDsAndChatArea(ctx, ids, areaID)
 	if err != nil {
 		log.Warn("记忆 RAG 命中反查失败，降级", "err", err)
 		return nil, false

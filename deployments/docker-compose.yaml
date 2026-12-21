@@ -71,6 +71,11 @@ services:
       JWT_SECRET: ${JWT_SECRET:-change-me-in-production}
       OB_TOKEN: ${OB_TOKEN:-}
       OB_ADMINS: ${OB_ADMINS:-}
+      MEMORY_V2_ENABLED: ${MEMORY_V2_ENABLED:-true}
+      MEMORY_V2_SHADOW: ${MEMORY_V2_SHADOW:-false}
+      MEMORY_V2_ALLOWLIST: ${MEMORY_V2_ALLOWLIST:-}
+      MEMORY_V2_PERCENT: ${MEMORY_V2_PERCENT:-100}
+      MEMORY_V1_WRITE_ENABLED: ${MEMORY_V1_WRITE_ENABLED:-true}
       # 链路追踪（Grafana Tempo）：OTLP HTTP 直推；留空 = 禁用（no-op 零开销）
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://tempo:4318"
       OTEL_SERVICE_NAME: juan-niang-neo

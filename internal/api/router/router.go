@@ -52,6 +52,25 @@ func RegisterRoutes(h *server.Hertz, svc *service.Service) {
 	api.POST("/memory/sync-rag", auth, svc.SyncMemoryRAG)
 	api.GET("/memory/sync-rag/stream", auth, svc.SyncMemoryRAGStream)
 
+	// Memory V2 管理面。旧 /memory/:chatAreaID/* 端点保留一个版本并已弃用。
+	api.GET("/memory-v2/items", auth, svc.ListMemoryV2Items)
+	api.GET("/memory-v2/status", auth, svc.GetMemoryV2Status)
+	api.POST("/memory-v2/items", auth, svc.AddMemoryV2Item)
+	api.GET("/memory-v2/items/:id/sources", auth, svc.ListMemoryV2Sources)
+	api.DELETE("/memory-v2/items/:id", auth, svc.DisableMemoryV2Item)
+	api.GET("/memory-v2/policies/:chatAreaID", auth, svc.GetMemoryV2Policy)
+	api.PUT("/memory-v2/policies/:chatAreaID", auth, svc.SaveMemoryV2Policy)
+	api.GET("/memory-v2/persona", auth, svc.ListMemoryV2Persona)
+	api.POST("/memory-v2/persona", auth, svc.SaveMemoryV2Persona)
+	api.GET("/memory-v2/plugin-items", auth, svc.ListMemoryV2Items)
+	api.GET("/memory-v2/plugin-executions", auth, svc.ListMemoryV2PluginExecutions)
+	api.GET("/memory-v2/plugin-policies", auth, svc.ListMemoryV2PluginPolicies)
+	api.PUT("/memory-v2/plugin-policies/:ppid", auth, svc.SaveMemoryV2PluginPolicy)
+	api.POST("/memory-v2/chat-areas/:chatAreaID/forget", auth, svc.ForgetMemoryV2ChatArea)
+	api.POST("/memory-v2/chat-areas/:chatAreaID/rebuild-namespace", auth, svc.RebuildMemoryV2Namespace)
+	api.GET("/memory-v2/outbox", auth, svc.ListMemoryV2Outbox)
+	api.POST("/memory-v2/outbox/:id/retry", auth, svc.RetryMemoryV2Outbox)
+
 	// Prompts
 	api.GET("/prompts", auth, svc.ListPrompts)
 	api.POST("/prompts", auth, svc.AddPrompt)

@@ -18,6 +18,7 @@ import (
 	"JuanNiang-Neo/internal/agent/stats"
 	"JuanNiang-Neo/internal/agent/tool"
 	"JuanNiang-Neo/internal/core/models"
+	memorymodules "JuanNiang-Neo/internal/memory/modules"
 	"JuanNiang-Neo/internal/metrics"
 	"JuanNiang-Neo/internal/otelx"
 
@@ -187,6 +188,12 @@ func (h *HagoCenter) processEvent(ctx context.Context, ev adapter.Event) {
 			}
 		}
 	}
+	// Memory V2 在插件拦截前先写可丢失的工作窗口，确保异步插件输出不会跑到
+	// 触发消息前面。是否持久化 ChatRecord 要等插件/回复策略决定，避免把所有
+	// 无关群聊永久保存。
+	if ev.PostType == "message" && ev.Message != nil {
+		h.observeIncomingMemoryV2(ctx, ev.Message)
+	}
 	// Phase 1: Plugin 统一拦截
 	if h.PluginEngine != nil {
 		_, pspan := otelx.Span(ctx, "plugin.dispatch")
@@ -194,6 +201,9 @@ func (h *HagoCenter) processEvent(ctx context.Context, ev adapter.Event) {
 		pspan.SetAttributes(attribute.Bool("consumed", result.Consumed), attribute.Bool("skip_reply", result.SkipReply))
 		pspan.End()
 		if result.Consumed {
+			// 被插件消费的命令/消息仍是机器人实际参与的一轮，持久化触发消息；
+			// 工作窗口已在插件执行前写入，这里只补事实记录，避免重复追加。
+			h.persistIncomingMemoryV2(ctx, ev.Message)
 			return
 		}
 		ev = result.Event
@@ -524,7 +534,10 @@ func (h *HagoCenter) memoryRecall(ctx context.Context, areaID, msg string, limit
 		return nil, nil
 	}
 	if query, _ := longterm.RecallTerms(msg); query != "" {
-		if items, ok := h.tryMemoryRAGRecall(ctx, query); ok {
+		if items, ok := h.tryMemoryRAGRecall(ctx, areaID, query); ok {
+			if h.memoryRollout.shadow && !h.memoryV2Active(areaID) {
+				h.shadowMemoryRecall(ctx, areaID, msg, items)
+			}
 			return items, nil
 		}
 	}
@@ -536,6 +549,9 @@ func (h *HagoCenter) memoryRecall(ctx context.Context, areaID, msg string, limit
 		} else {
 			log.Info("记忆检索: 方式=pg_trgm/最近", "query", headText(msg, 20), "hits", 0, "top", "")
 		}
+	}
+	if h.memoryRollout.shadow && !h.memoryV2Active(areaID) {
+		h.shadowMemoryRecall(ctx, areaID, msg, items)
 	}
 	return items, err
 }
@@ -552,7 +568,7 @@ func (h *HagoCenter) writeBatchToMemory(ctx context.Context, events []adapter.Ev
 		}
 		if mu := memoryMsg(ev.Message); mu != "" {
 			batchMsgs = append(batchMsgs, mu)
-			if h.Memory != nil {
+			if h.Memory != nil && h.legacyMemoryWritesEnabled() {
 				// 幂等去重键：仅真实 OneBot11 消息（message_id≠0）携带；
 				// 无 ID 的事件（cronjob/webhook 注入）不去重，避免误吞不同消息
 				msgID := ""
@@ -943,7 +959,7 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 
 	// ---------- 构建系统提示词（长期记忆 + 核心提示词；工具感知交由 Eino tools 参数处理） ----------
 	var longTermMems []string
-	if h.Memory != nil {
+	if h.Memory != nil && !h.memoryV2Active(chatArea.ID) {
 		// 记忆召回：RAG 向量语义检索首选 → 降级 pg_trgm gram 召回 → 最近条目；
 		// LTM_RECALL_MODE=recent 可整体关闭语义/向量路径
 		longTermMems, _ = h.memoryRecall(ctx, chatArea.ID, combinedUserMsg, 5)
@@ -951,7 +967,7 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 
 	sessionCtxStr := h.buildSessionContext(ctx, msg, events[len(events)-1].Admins)
 	skillMem := ""
-	if h.Memory != nil {
+	if h.Memory != nil && !h.memoryV2Active(chatArea.ID) {
 		skillMem = h.Memory.GetSkillMemory()
 	}
 	systemCtx, _ := h.Prompt.BuildFullContext(ctx, longTermMems, skillMem)
@@ -981,7 +997,7 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 	}
 	// 合并开头连续 system（保留一条，内容换行拼接）
 	einoMsgs = mergeLeadingSystemMsgs(einoMsgs)
-	if h.Memory != nil {
+	if h.Memory != nil && !h.memoryV2Active(chatArea.ID) {
 		stMsgs, err := h.Memory.GetShortTermMessages(ctx, chatArea.ID)
 		if err == nil {
 			// 方案2：剔除本批消息（已由下方 userMsgs 注入），避免上下文重复出现
@@ -1034,7 +1050,12 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 		einoMsgs = append(einoMsgs, &einoschema.Message{Role: einoschema.User, Content: content})
 	}
 	for _, ev := range events {
-		h.Session.AppendRecord(ctx, chatArea.ID, ev.Message.UserID, "user", strings.TrimSpace(ev.Message.RawMessage), 0, nil)
+		sourceRef := ""
+		if ev.Message.MessageID != 0 {
+			sourceRef = strconv.FormatInt(ev.Message.MessageID, 10)
+		}
+		_, _ = h.Session.AppendRecordWithSource(ctx, chatArea.ID, ev.Message.UserID, "user", strings.TrimSpace(ev.Message.RawMessage), 0, nil,
+			models.ChatSourceUser, sourceRef, nil)
 	}
 
 	// ---------- 回复策略 & AgentLite ----------
@@ -1076,6 +1097,8 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 		StripMarkdown:      rs.StripMarkdown,
 		DisableSplit:       false,
 		LoopID:             loopID,
+		ChatAreaID:         chatArea.ID,
+		MemoryQuery:        combinedUserMsg,
 	}
 	ctx = WithMsgSessionCtx(ctx, msgCtx)
 
@@ -1205,7 +1228,9 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 				}
 				h.recordChat(ctx, chatArea.ID, userID, "assistant", text, tokens, callsJSON)
 				if h.Memory != nil {
-					h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{Role: "assistant", Content: text})
+					if h.legacyMemoryWritesEnabled() {
+						h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{Role: "assistant", Content: text})
+					}
 				}
 			}
 		}
@@ -1220,7 +1245,9 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 				h.sendReply(ctx, msg, assistantContent, rs)
 				h.recordChat(ctx, chatArea.ID, userID, "assistant", assistantContent, int(totalTokens), callsJSON)
 				if h.Memory != nil {
-					h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{Role: "assistant", Content: assistantContent})
+					if h.legacyMemoryWritesEnabled() {
+						h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{Role: "assistant", Content: assistantContent})
+					}
 				}
 			}
 		} else if assistantContent != "" {
@@ -1617,8 +1644,22 @@ func getTargetID(msg *adapter.MessageEvent) int64 {
 }
 
 func (h *HagoCenter) recordChat(ctx context.Context, chatAreaID string, userID int64, role, content string, tokens int, toolCalls models.JSONMap) {
-	if err := h.Session.AppendRecord(ctx, chatAreaID, userID, role, content, tokens, toolCalls); err != nil {
+	record, err := h.Session.AppendRecordWithSource(ctx, chatAreaID, userID, role, content, tokens, toolCalls, models.ChatSourceAgent, "", nil)
+	if err != nil {
 		log.Error("记录聊天失败", "err", err)
+		return
+	}
+	if h.memoryV2Observe(chatAreaID) {
+		var recordID *int64
+		if record != nil {
+			recordID = &record.ID
+		}
+		_ = h.MemoryV2.Service.ObserveTurn(ctx, memorymodules.ObserveTurnRequest{
+			ChatAreaID: chatAreaID, ChatRecordID: recordID, AllowFormation: true,
+			Message: memorymodules.WorkingMessage{
+				Role: role, Content: content, Source: models.ChatSourceAgent, UserID: userID, CreatedAt: time.Now(),
+			},
+		})
 	}
 }
 

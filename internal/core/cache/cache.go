@@ -53,6 +53,11 @@ func (c *Cache) Del(ctx context.Context, keys ...string) error {
 	return c.client.Del(ctx, full...).Err()
 }
 
+// Expire 为业务 key 设置 TTL。调用方仍传不含全局 prefix 的 key。
+func (c *Cache) Expire(ctx context.Context, key string, ttl time.Duration) error {
+	return c.client.Expire(ctx, c.key(key), ttl).Err()
+}
+
 func (c *Cache) Exists(ctx context.Context, keys ...string) (int64, error) {
 	full := make([]string, len(keys))
 	for i, k := range keys {

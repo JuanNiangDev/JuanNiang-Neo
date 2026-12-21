@@ -282,6 +282,7 @@ func main() {
 		hago,
 		hago,
 	)
+	pluginEngine.SetMemorySink(hago)
 	if err := pluginEngine.LoadAll(); err != nil {
 		log.Error("插件加载失败", "err", err)
 	}
@@ -302,6 +303,13 @@ func main() {
 		adapterProv,
 		func() *ragcaller.Client { return hago.RAGClient.Load() },
 		hago.Providers)
+	gm.SetMemoryContextProvider(func(ctx context.Context, groupID int64, query string) string {
+		area, err := coreInst.DAO.ChatArea.GetOrCreate(ctx, models.AreaTypeGroup, groupID)
+		if err != nil {
+			return ""
+		}
+		return hago.ModerationMemoryContext(ctx, area.ID, query)
+	})
 	// 群管理处罚/刷屏/复读回复也写统计事件（source=groupmgr；未启用统计时为 nil 跳过）
 	gm.SetStats(statsWriter)
 	if err := gm.Init(ctx); err != nil {
@@ -339,6 +347,7 @@ func main() {
 	svc.ProviderGroup = hago.Providers
 	svc.MCPGroup = hago.MCP
 	svc.MemoryGroup = hago.Memory
+	svc.MemoryV2 = hago.MemoryV2
 	svc.SessionMgr = hago.Session
 	svc.ToolRegistry = hago.Tools
 	svc.SkillEngine = hago.Skills

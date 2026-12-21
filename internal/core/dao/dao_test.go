@@ -132,6 +132,42 @@ func TestChatAreaDAO_GetOrCreate(t *testing.T) {
 	}
 }
 
+func TestChatRecordDAO_CreateIfSourceAbsent(t *testing.T) {
+	db := testDB(t)
+	dao := NewChatRecordDAO(db)
+	ctx := context.Background()
+	record := &models.ChatRecord{
+		ChatAreaID: "area-1",
+		UserID:     42,
+		Role:       "user",
+		Content:    "触发插件",
+		Source:     models.ChatSourceUser,
+		SourceRef:  "message-100",
+	}
+
+	created, err := dao.CreateIfSourceAbsent(ctx, record)
+	if err != nil || !created {
+		t.Fatalf("first create = %v, %v; want true, nil", created, err)
+	}
+	duplicate := *record
+	duplicate.ID = 0
+	created, err = dao.CreateIfSourceAbsent(ctx, &duplicate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created {
+		t.Fatal("duplicate source_ref should not create a second record")
+	}
+
+	var count int64
+	if err := db.Model(&models.ChatRecord{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("chat record count = %d, want 1", count)
+	}
+}
+
 func TestSessionDAO_GetOrCreate(t *testing.T) {
 	db := testDB(t)
 	ctx := context.Background()

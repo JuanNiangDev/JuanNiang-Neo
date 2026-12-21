@@ -35,6 +35,8 @@ type Manager struct {
 	adp       *adapter.Adapter
 	getRAG    func() *caller.Client // RAG 客户端（热更新，nil = 未配置 → 降级）
 	providers *provider.ProviderGroup
+	// memoryContext 注入当前群的只读 Memory V2 上下文；不得包含插件私有状态。
+	memoryContext func(ctx context.Context, groupID int64, query string) string
 
 	// stats 群消息/回复统计写入器（Loki+Promtail 通道；nil = 未启用）。
 	// 处罚/刷屏/复读回复的埋点出口，由 main 注入（SetStats）。
@@ -131,6 +133,11 @@ func New(d *dao.GroupMgrDAO, adp *adapter.Adapter, getRAG func() *caller.Client,
 // SetStats 注入群消息/回复统计写入器（Loki+Promtail 通道；nil = 不埋点）。
 // 处罚/刷屏/复读回复发送时写入 direction=reply 事件，来源标记为 groupmgr。
 func (m *Manager) SetStats(w *stats.Writer) { m.stats = w }
+
+// SetMemoryContextProvider 注入违禁 LLM 的当前群只读记忆上下文提供者。
+func (m *Manager) SetMemoryContextProvider(fn func(context.Context, int64, string) string) {
+	m.memoryContext = fn
+}
 
 // Init 初始化：建默认配置 + 载入内存缓存（词库仅从 go:embed txt 加载到内存，不入 DB）。
 func (m *Manager) Init(ctx context.Context) error {

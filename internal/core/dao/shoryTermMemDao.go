@@ -46,6 +46,31 @@ func (d *LongTermMemoryItemDAO) GetByIDs(ctx context.Context, ids []string) ([]m
 	return list, err
 }
 
+// GetByIDsAndChatArea 按 ID 集合反查当前 ChatArea 的长期记忆。
+// ChatArea 条件必须与 ID 条件同时存在，防止全局向量命中把其他会话的内容带入当前对话。
+func (d *LongTermMemoryItemDAO) GetByIDsAndChatArea(ctx context.Context, ids []string, chatAreaID string) ([]models.LongTermMemoryItem, error) {
+	if len(ids) == 0 || chatAreaID == "" {
+		return nil, nil
+	}
+	var list []models.LongTermMemoryItem
+	err := d.db.WithContext(ctx).
+		Where("id IN ? AND chat_area_id = ?", ids, chatAreaID).
+		Find(&list).Error
+	return list, err
+}
+
+// ListIDsByChatArea 返回当前 ChatArea 的全部长期记忆 ID。
+func (d *LongTermMemoryItemDAO) ListIDsByChatArea(ctx context.Context, chatAreaID string) ([]string, error) {
+	if chatAreaID == "" {
+		return nil, nil
+	}
+	var ids []string
+	err := d.db.WithContext(ctx).Model(&models.LongTermMemoryItem{}).
+		Where("chat_area_id = ?", chatAreaID).
+		Pluck("id", &ids).Error
+	return ids, err
+}
+
 // ListAllIDs 返回全部条目 ID（供 RAG 记忆候选集构建，仅主键列）。
 func (d *LongTermMemoryItemDAO) ListAllIDs(ctx context.Context) ([]string, error) {
 	var ids []string

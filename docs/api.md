@@ -326,6 +326,44 @@ MCP（Model Context Protocol，SSE 传输）服务器配置 CRUD，支持运行�
 
 **Body**: `hot_area_size` int、`hot_memory_ttl` int（均必填）。**data** `LongTermMemoryResp`。
 
+> 上述 V1 配置与 `/memory/sync-rag*` 已弃用，响应带 `Deprecation: true` 和
+> `Sunset: Wed, 20 Jan 2027 00:00:00 GMT`。迁移到以下 Memory V2 管理接口。
+
+### Memory V2
+
+Memory V2 以 Postgres 为事实来源，所有条目严格按 ChatArea UUID 隔离；插件结果
+可按 PPID/execution ID 审计。以下接口均需管理员 JWT。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/memory-v2/status` | 查看 legacy 导入数量与 formation/outbox 队列状态 |
+| GET | `/memory-v2/items` | 按 `chat_area_id/ppid/execution_id/kind/status/limit/offset` 查询 |
+| POST | `/memory-v2/items` | 手工新增 ChatArea fact/episode/state/group_culture/legacy_summary |
+| GET | `/memory-v2/items/:id/sources` | 查看 ChatRecord、OneBot message、插件 execution 与内容哈希来源 |
+| DELETE | `/memory-v2/items/:id` | 禁用条目并通过 outbox 删除 RAG 索引 |
+| GET/PUT | `/memory-v2/policies/:chatAreaID` | 获取/保存 ChatArea policy；`_global` 表示全局默认 |
+| GET/POST | `/memory-v2/persona` | 列出或保存 core / learned_style 人格条目及 candidate/active/disabled 状态 |
+| GET | `/memory-v2/plugin-items` | 按 PPID、execution、kind 查询插件记忆 |
+| GET | `/memory-v2/plugin-executions` | 按 ChatArea、PPID、状态查询插件 execution 审计链 |
+| GET | `/memory-v2/plugin-policies` | 列出单插件策略覆盖 |
+| PUT | `/memory-v2/plugin-policies/:ppid` | 设置插件 working/none 与 explicit/extract 覆盖 |
+| POST | `/memory-v2/chat-areas/:chatAreaID/forget` | 遗忘工作窗口、Postgres 记忆及 namespace 索引 |
+| POST | `/memory-v2/chat-areas/:chatAreaID/rebuild-namespace` | 从 Postgres 排队重建 `chat_area:<uuid>` |
+| GET | `/memory-v2/outbox?status=&limit=` | 查看 RAG upsert/delete outbox |
+| POST | `/memory-v2/outbox/:id/retry` | 立即重新排队一条非 running outbox |
+
+Policy 字段：`working_ttl_seconds`（最大 30 天）、`working_window`（1–1000）、
+`formation_threshold`、`idle_formation_seconds`、`plugin_output`（working/none）、
+`plugin_long_term`（explicit/extract）、`enabled`。
+
+手工新增条目必须为 `scope=chat_area` 且提供 `chat_area_id`；`state` 必须有
+`expires_at`。全局人格只能通过 `/memory-v2/persona` 管理，聊天事实不能绕过分层
+写入 `agent:global`。
+
+插件输出策略按最严格层合并：单次 `memory=none`、插件级 `none` 或 ChatArea
+`plugin_output=none` 任一命中即不写入；自动提取要求 manifest、插件覆盖和
+ChatArea policy 同时允许 `extract`。
+
 ---
 
 ## 7. Prompts

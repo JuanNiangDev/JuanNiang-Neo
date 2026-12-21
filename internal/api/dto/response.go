@@ -270,6 +270,9 @@ type ChatRecordResp struct {
 	Content    string         `json:"content"`
 	TokenCount int            `json:"token_count"`
 	ToolCalls  models.JSONMap `json:"tool_calls"`
+	Source     string         `json:"source"`
+	SourceRef  string         `json:"source_ref,omitempty"`
+	Metadata   models.JSONMap `json:"metadata,omitempty"`
 	CreatedAt  time.Time      `json:"created_at"`
 }
 

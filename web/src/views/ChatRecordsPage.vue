@@ -142,7 +142,7 @@ watch(roleFilter, () => { page.value = 1; fetch() })
 watch(limit, () => { page.value = 1 })
 
 function emptyDetail(): ChatRecordResp {
-  return { id: 0, chat_area_id: '', user_id: 0, role: '', content: '', token_count: 0, tool_calls: null, created_at: '' }
+  return { id: 0, chat_area_id: '', user_id: 0, role: '', content: '', token_count: 0, tool_calls: null, source: '', created_at: '' }
 }
 
 const roleColor = (r: string): string => (r === 'user' ? 'primary' : r === 'assistant' ? 'success' : 'warning')
