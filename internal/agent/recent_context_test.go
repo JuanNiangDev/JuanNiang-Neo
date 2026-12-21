@@ -35,8 +35,8 @@ func TestFormatRecentContext(t *testing.T) {
 	if got == "" {
 		t.Fatal("expected non-empty context")
 	}
-	if !strings.HasPrefix(got, "以下是该消息之前最近的聊天记录") {
-		t.Errorf("missing header: %q", got)
+	if !strings.HasPrefix(got, `<EVIDENCE type="recent_chat_history" provenance="onebot11"`) {
+		t.Errorf("missing typed evidence header: %q", got)
 	}
 	// 锚点 105 与空消息 103 被过滤；101~104 升序保留
 	if strings.Contains(got, "看完回复我") {

@@ -502,7 +502,7 @@ type ReplyStrategyResp struct {
 	BotName            string  `json:"bot_name"`
 	StripMarkdown      bool    `json:"strip_markdown"`
 	AgentLite          bool    `json:"agent_lite"`
-	RelevancePrompt    string  `json:"relevance_prompt"`  // 相关性检测自定义提示词
+	RelevancePrompt    string  `json:"relevance_prompt"`  // 相关性检测补充策略
 	RelevanceModel     string  `json:"relevance_model"`   // 相关性检测使用的 Text Provider ID
 	RelevanceTimeout   int     `json:"relevance_timeout"` // 相关性检测超时（秒）
 	LLMTimeout         int     `json:"llm_timeout"`       // LLM 请求全局默认等待超时（秒）
@@ -525,7 +525,7 @@ type GroupMgrConfigResp struct {
 	CopyThreshold        int      `json:"copy_threshold"`
 	ViolationMuteSeconds int      `json:"violation_mute_seconds"`
 	ExcludeGroups        []string `json:"exclude_groups"`
-	LLMPrompt            string   `json:"llm_prompt"`   // 统一检测提示词
+	LLMPrompt            string   `json:"llm_prompt"`   // 统一检测补充策略
 	LLMCriteria          string   `json:"llm_criteria"` // 已废弃（兼容）
 	LLMGrayPrompt        string   `json:"llm_gray_prompt"`
 	LLMHighRiskPrompt    string   `json:"llm_high_risk_prompt"`

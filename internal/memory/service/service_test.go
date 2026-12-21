@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	memdao "JuanNiang-Neo/internal/memory/dao"
 	"JuanNiang-Neo/internal/memory/modules"
@@ -17,6 +19,30 @@ import (
 type captureWorkingStore struct {
 	mu       sync.Mutex
 	messages map[string][]modules.WorkingMessage
+}
+
+type indexCall struct {
+	operation modules.OutboxOperation
+	id        string
+	content   string
+}
+
+type recordingIndexer struct {
+	calls []indexCall
+}
+
+func (i *recordingIndexer) Upsert(_ context.Context, _ string, id, content string) error {
+	i.calls = append(i.calls, indexCall{operation: modules.OutboxUpsert, id: id, content: content})
+	return nil
+}
+
+func (i *recordingIndexer) Delete(_ context.Context, _ string, id string) error {
+	i.calls = append(i.calls, indexCall{operation: modules.OutboxDelete, id: id})
+	return nil
+}
+
+func (*recordingIndexer) Search(context.Context, string, string, int) ([]DenseHit, error) {
+	return nil, nil
 }
 
 func (s *captureWorkingStore) Append(_ context.Context, areaID string, message modules.WorkingMessage, _ int, _ time.Duration) error {
@@ -489,6 +515,49 @@ func TestFormationPersistsSourcesAndCoveredCursor(t *testing.T) {
 	}
 }
 
+func TestFormationUsesProposalSourceRefs(t *testing.T) {
+	_, d := newTestService(t)
+	now := time.Now().Add(-time.Minute)
+	working := &captureWorkingStore{messages: map[string][]modules.WorkingMessage{
+		"area-a": {
+			{Role: "user", Source: "user", Content: "以后叫我小林", MessageID: "101", CreatedAt: now},
+			{Role: "user", Source: "user", Content: "今天天气不错", MessageID: "102", CreatedAt: now.Add(time.Second)},
+		},
+	}}
+	formation := func(context.Context, string, string, []modules.WorkingMessage) ([]modules.FormationProposal, string, error) {
+		uid := int64(7)
+		return []modules.FormationProposal{{
+			Action: "add", Kind: modules.KindProfile, Layer: modules.LayerLong, FactKey: "preferred_name",
+			Content: "用户希望被称为小林", SourceRefs: []string{"m1"}, SubjectUserID: &uid, Confidence: 0.95, Importance: 0.7,
+		}}, "用户希望被称为小林", nil
+	}
+	svc := NewService(d, working, formation, nil, Config{})
+	if err := svc.processFormation(context.Background(), &modules.MemoryFormationJob{ID: "job-source-ref", ChatAreaID: "area-a"}); err != nil {
+		t.Fatal(err)
+	}
+	items, _, err := d.ListMemory(context.Background(), "area-a", "", "", "", "", 10, 0)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("formation items=%d err=%v", len(items), err)
+	}
+	sources, err := d.ListSources(context.Background(), items[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 1 || sources[0].OneBotMessageID != "101" {
+		t.Fatalf("source_refs 未精确约束证据: %+v", sources)
+	}
+}
+
+func TestSanitizeFormationSummaryRejectsSensitiveAndLimitsLength(t *testing.T) {
+	if got := sanitizeFormationSummary("验证码 123456", "旧摘要"); got != "旧摘要" {
+		t.Fatalf("敏感摘要应回退旧摘要: %q", got)
+	}
+	got := sanitizeFormationSummary(strings.Repeat("记", 2100), "")
+	if utf8.RuneCountInString(got) != 2000 {
+		t.Fatalf("摘要长度=%d，期望 2000", utf8.RuneCountInString(got))
+	}
+}
+
 func TestFormationQueuedDuringRunningCreatesSuccessor(t *testing.T) {
 	_, d := newTestService(t)
 	ctx := context.Background()
@@ -518,5 +587,301 @@ func TestFormationQueuedDuringRunningCreatesSuccessor(t *testing.T) {
 	}
 	if successor.ID == first.ID {
 		t.Fatal("后继任务错误复用了已完成任务")
+	}
+}
+
+func TestRecallScopesMemberMemoryToCurrentParticipants(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	userA, userB := int64(101), int64(202)
+	memories := []modules.MemoryItem{
+		{Scope: modules.ScopeChatArea, ChatAreaID: "area-a", Kind: modules.KindGroupCulture, FactKey: "group", Content: "本群把机器人叫团子", Confidence: 1, Importance: 1},
+		{Scope: modules.ScopeChatArea, ChatAreaID: "area-a", SubjectUserID: &userA, Kind: modules.KindProfile, FactKey: "a-style", Content: "用户 A 喜欢简短回答", Confidence: 1, Importance: 1},
+		{Scope: modules.ScopeChatArea, ChatAreaID: "area-a", SubjectUserID: &userB, Kind: modules.KindProfile, FactKey: "b-style", Content: "用户 B 喜欢详细说明", Confidence: 1, Importance: 1},
+	}
+	for _, memory := range memories {
+		if err := svc.AddMemory(ctx, true, memory); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bundle, err := svc.Recall(ctx, modules.RecallRequest{
+		ChatAreaID: "area-a", CurrentUserID: userA, Query: "回答 团子",
+		Consumer: modules.ConsumerAgent, TokenBudget: 1000, Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents := make(map[string]bool)
+	for _, item := range bundle.Items {
+		contents[item.Content] = true
+	}
+	if !contents["本群把机器人叫团子"] || !contents["用户 A 喜欢简短回答"] {
+		t.Fatalf("当前用户或群级记忆缺失: %+v", contents)
+	}
+	if contents["用户 B 喜欢详细说明"] {
+		t.Fatal("召回泄漏了同群其他成员画像")
+	}
+
+	batch, err := svc.Recall(ctx, modules.RecallRequest{
+		ChatAreaID: "area-a", ParticipantUserIDs: []int64{userA, userB, userA, 0}, Query: "回答",
+		Consumer: modules.ConsumerRelevance, TokenBudget: 1000, Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchContents := make(map[string]bool)
+	for _, item := range batch.Items {
+		batchContents[item.Content] = true
+	}
+	if !batchContents["用户 A 喜欢简短回答"] || !batchContents["用户 B 喜欢详细说明"] {
+		t.Fatalf("批次参与者记忆不完整: %+v", batchContents)
+	}
+}
+
+func TestRecallDoesNotReinforceButNewEvidenceDoes(t *testing.T) {
+	svc, d := newTestService(t)
+	ctx := context.Background()
+	now := time.Now()
+	item := modules.MemoryItem{
+		Scope: modules.ScopeChatArea, ChatAreaID: "area-a", Kind: modules.KindProfile, Layer: modules.LayerShort,
+		FactKey: "style", Content: "用户喜欢简洁回答", Status: modules.StatusActive,
+		Confidence: 1, Importance: 1, Strength: 0.8, StrengthUpdatedAt: now.Add(-15 * 24 * time.Hour), DecayDays: 30,
+	}
+	firstSource := modules.MemorySource{OneBotMessageID: "m1", SourceTime: now, ContentHash: "hash-1"}
+	if err := d.UpsertMemory(ctx, &item, &firstSource, "chat_area:area-a"); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := svc.Recall(ctx, modules.RecallRequest{
+		ChatAreaID: "area-a", Query: "简洁", Consumer: modules.ConsumerAgent, TokenBudget: 500, Timeout: time.Second,
+	})
+	if err != nil || len(bundle.Items) != 1 {
+		t.Fatalf("recall items=%d err=%v", len(bundle.Items), err)
+	}
+	if bundle.Items[0].Strength < 0.29 || bundle.Items[0].Strength > 0.31 {
+		t.Fatalf("unexpected effective strength %.3f", bundle.Items[0].Strength)
+	}
+	afterRecall, err := d.GetMemoryByID(ctx, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterRecall.ReinforcementCount != 0 || !afterRecall.StrengthUpdatedAt.Equal(item.StrengthUpdatedAt) {
+		t.Fatalf("召回不应强化记忆: %+v", afterRecall)
+	}
+
+	repeated := item
+	repeated.ID = ""
+	secondSource := modules.MemorySource{OneBotMessageID: "m2", SourceTime: now.Add(time.Minute), ContentHash: "hash-2"}
+	if err := d.UpsertMemory(ctx, &repeated, &secondSource, "chat_area:area-a"); err != nil {
+		t.Fatal(err)
+	}
+	reinforced, err := d.GetMemoryByID(ctx, item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reinforced.Strength != 1 || reinforced.ReinforcementCount != 1 || !reinforced.StrengthUpdatedAt.After(item.StrengthUpdatedAt) {
+		t.Fatalf("新证据未强化记忆: %+v", reinforced)
+	}
+	if err := d.UpsertMemory(ctx, &repeated, &secondSource, "chat_area:area-a"); err != nil {
+		t.Fatal(err)
+	}
+	retried, _ := d.GetMemoryByID(ctx, item.ID)
+	if retried.ReinforcementCount != 1 {
+		t.Fatalf("同一证据重试不应重复强化，count=%d", retried.ReinforcementCount)
+	}
+}
+
+func TestDormantLifecycleLeavesRecallAndPinRestores(t *testing.T) {
+	svc, d := newTestService(t)
+	ctx := context.Background()
+	policy := modules.MemoryPolicy{
+		ScopeKey: "chat_area:area-a", ChatAreaID: "area-a", WorkingTTLSeconds: 3600, WorkingWindow: 20,
+		FormationThreshold: 10, IdleFormationSeconds: 120, PluginOutput: "working", PluginLongTerm: "explicit",
+		ShortDecayDays: 30, LongDecayDays: 200, ProtectionLine: 0.5, DormantThreshold: 0.1, DormantGraceDays: 2, Enabled: true,
+	}
+	if err := svc.SavePolicy(ctx, &policy); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	item := modules.MemoryItem{
+		Scope: modules.ScopeChatArea, ChatAreaID: "area-a", Kind: modules.KindEpisode, Layer: modules.LayerShort,
+		Content: "一起看过流星雨", Status: modules.StatusActive, Confidence: 1, Importance: 1,
+		Strength: 0.05, StrengthUpdatedAt: now, DecayDays: 30,
+	}
+	source := modules.MemorySource{OneBotMessageID: "m1", SourceTime: now, ContentHash: "episode-hash"}
+	if err := d.UpsertMemory(ctx, &item, &source, "chat_area:area-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RunGC(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	dormant, err := d.GetMemoryByID(ctx, item.ID)
+	if err != nil || dormant.Status != modules.StatusDormant || dormant.GraceExpiresAt == nil {
+		t.Fatalf("记忆未进入 dormant: item=%+v err=%v", dormant, err)
+	}
+	bundle, err := svc.Recall(ctx, modules.RecallRequest{
+		ChatAreaID: "area-a", Query: "流星雨", Consumer: modules.ConsumerAgent, TokenBudget: 500, Timeout: time.Second,
+	})
+	if err != nil || len(bundle.Items) != 0 {
+		t.Fatalf("dormant 文本不应注入模型 items=%d err=%v", len(bundle.Items), err)
+	}
+	if err := svc.SetMemoryPinned(ctx, 0, true, item.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	restored, _ := d.GetMemoryByID(ctx, item.ID)
+	if restored.Status != modules.StatusActive || !modules.IsPinned(*restored) || restored.Strength != 1 {
+		t.Fatalf("pin 未恢复 dormant 记忆: %+v", restored)
+	}
+	if err := svc.SetMemoryPinned(ctx, 0, true, item.ID, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRelationshipIsAgentOnlyAndAutobiographicalIsAdminManaged(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	uid := int64(7)
+	if err := svc.AddMemory(ctx, true, modules.MemoryItem{
+		Scope: modules.ScopeChatArea, ChatAreaID: "area-a", SubjectUserID: &uid, Kind: modules.KindRelationship,
+		FactKey: "shared-project", Content: "我们一起完成过第一次发布", Confidence: 1, Importance: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ManagePersona(ctx, true, modules.AgentPersonaItem{
+		Layer: "autobiographical", Content: "我把长期陪伴看作自己的重要经历", Status: modules.StatusActive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agentBundle, err := svc.Recall(ctx, modules.RecallRequest{
+		ChatAreaID: "area-a", CurrentUserID: uid, Query: "发布", Consumer: modules.ConsumerAgent, TokenBudget: 500, Timeout: time.Second,
+	})
+	if err != nil || len(agentBundle.Items) != 1 || len(agentBundle.Persona) != 1 {
+		t.Fatalf("主 Agent 社交记忆不完整: items=%d persona=%d err=%v", len(agentBundle.Items), len(agentBundle.Persona), err)
+	}
+	relevance, err := svc.Recall(ctx, modules.RecallRequest{
+		ChatAreaID: "area-a", CurrentUserID: uid, Query: "发布", Consumer: modules.ConsumerRelevance, TokenBudget: 500, Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(relevance.Items) != 0 || len(relevance.Persona) != 0 {
+		t.Fatal("relationship/autobiographical 不得进入相关性分类器")
+	}
+}
+
+func TestUserCorrectionAndEvidenceCascade(t *testing.T) {
+	svc, d := newTestService(t)
+	ctx := context.Background()
+	uid := int64(42)
+	item := modules.MemoryItem{
+		Scope: modules.ScopeChatArea, ChatAreaID: "area-a", SubjectUserID: &uid, Kind: modules.KindFact,
+		FactKey: "class-time", Content: "课程时间是 14:00", Status: modules.StatusActive, Confidence: 1, Importance: 1,
+	}
+	recordID := int64(88)
+	source := modules.MemorySource{ChatRecordID: &recordID, SourceTime: time.Now(), ContentHash: "record-88"}
+	if err := d.UpsertMemory(ctx, &item, &source, "chat_area:area-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CorrectUserMemory(ctx, 99, false, item.ID, "课程时间是 15:00"); !errors.Is(err, ErrPermission) {
+		t.Fatalf("其他用户不应能纠正记忆: %v", err)
+	}
+	corrected, err := svc.CorrectUserMemory(ctx, uid, false, item.ID, "课程时间是 15:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, _ := d.GetMemoryByID(ctx, item.ID)
+	if old.Status != modules.StatusSuperseded || corrected.Version != old.Version+1 || corrected.SupersedesID == nil || *corrected.SupersedesID != old.ID {
+		t.Fatalf("纠正未形成取代链 old=%+v corrected=%+v", old, corrected)
+	}
+
+	evidenceItem := modules.MemoryItem{
+		Scope: modules.ScopeChatArea, ChatAreaID: "area-a", SubjectUserID: &uid, Kind: modules.KindProfile,
+		FactKey: "drink", Content: "用户喜欢无糖咖啡", Status: modules.StatusActive, Confidence: 1, Importance: 1,
+	}
+	recordID = 99
+	evidenceSource := modules.MemorySource{ChatRecordID: &recordID, SourceTime: time.Now(), ContentHash: "record-99"}
+	if err := d.UpsertMemory(ctx, &evidenceItem, &evidenceSource, "chat_area:area-a"); err != nil {
+		t.Fatal(err)
+	}
+	revoked, err := svc.RevokeChatRecordSources(ctx, recordID, uid, "用户要求忘记原话")
+	if err != nil || revoked != 1 {
+		t.Fatalf("证据撤销失败 revoked=%d err=%v", revoked, err)
+	}
+	disabled, _ := d.GetMemoryByID(ctx, evidenceItem.ID)
+	if disabled.Status != modules.StatusDisabled {
+		t.Fatalf("无剩余证据的派生记忆未禁用: %+v", disabled)
+	}
+}
+
+func TestOutboxReplayConvergesToCurrentPostgresState(t *testing.T) {
+	_, d := newTestService(t)
+	indexer := &recordingIndexer{}
+	svc := NewService(d, nil, nil, indexer, Config{})
+	ctx := context.Background()
+	item := modules.MemoryItem{
+		Scope: modules.ScopeChatArea, ChatAreaID: "area-a", Kind: modules.KindFact,
+		FactKey: "state", Content: "当前事实", Status: modules.StatusActive, Confidence: 1, Importance: 1,
+	}
+	source := modules.MemorySource{OneBotMessageID: "m1", SourceTime: time.Now(), ContentHash: "hash"}
+	if err := d.UpsertMemory(ctx, &item, &source, "chat_area:area-a"); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := d.ListOutbox(ctx, string(modules.JobPending), 20)
+	if err != nil || len(jobs) == 0 {
+		t.Fatalf("missing initial upsert: jobs=%d err=%v", len(jobs), err)
+	}
+	var staleUpsert modules.MemoryIndexOutbox
+	for _, job := range jobs {
+		if job.MemoryItemID == item.ID && job.Operation == modules.OutboxUpsert {
+			staleUpsert = job
+			break
+		}
+	}
+	if staleUpsert.ID == "" {
+		t.Fatal("initial upsert not found")
+	}
+	if err := svc.DisableMemory(ctx, item.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.processOutbox(ctx, &staleUpsert); err != nil {
+		t.Fatal(err)
+	}
+	if got := indexer.calls[len(indexer.calls)-1]; got.operation != modules.OutboxDelete {
+		t.Fatalf("stale upsert resurrected disabled memory: %+v", got)
+	}
+
+	restored := modules.MemoryItem{
+		Scope: modules.ScopeChatArea, ChatAreaID: "area-a", Kind: modules.KindEpisode,
+		Content: "可恢复经历", Status: modules.StatusActive, Confidence: 1, Importance: 1,
+	}
+	restoredSource := modules.MemorySource{OneBotMessageID: "m2", SourceTime: time.Now(), ContentHash: "hash-2"}
+	if err := d.UpsertMemory(ctx, &restored, &restoredSource, "chat_area:area-a"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := d.MarkMemoryDormant(ctx, restored.ID, 0.05, now, now.Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err = d.ListOutbox(ctx, string(modules.JobPending), 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var staleDelete modules.MemoryIndexOutbox
+	for _, job := range jobs {
+		if job.MemoryItemID == restored.ID && job.Operation == modules.OutboxDelete {
+			staleDelete = job
+			break
+		}
+	}
+	if staleDelete.ID == "" {
+		t.Fatal("dormant delete not found")
+	}
+	if err := svc.SetMemoryPinned(ctx, 0, true, restored.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.processOutbox(ctx, &staleDelete); err != nil {
+		t.Fatal(err)
+	}
+	if got := indexer.calls[len(indexer.calls)-1]; got.operation != modules.OutboxUpsert || got.content != restored.Content {
+		t.Fatalf("stale delete removed restored memory: %+v", got)
 	}
 }

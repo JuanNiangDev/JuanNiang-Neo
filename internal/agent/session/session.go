@@ -2,6 +2,8 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"time"
 
 	"JuanNiang-Neo/internal/agent/provider"
@@ -131,15 +133,16 @@ func (sm *SessionManager) AppendRecordWithSource(
 		}
 	}
 	record := &models.ChatRecord{
-		ChatAreaID: chatAreaID,
-		UserID:     userID,
-		Role:       role,
-		Content:    content,
-		TokenCount: tokenCount,
-		ToolCalls:  toolCalls,
-		Source:     source,
-		SourceRef:  sourceRef,
-		Metadata:   metadata,
+		ChatAreaID:  chatAreaID,
+		UserID:      userID,
+		Role:        role,
+		Content:     content,
+		ContentHash: chatRecordContentHash(content),
+		TokenCount:  tokenCount,
+		ToolCalls:   toolCalls,
+		Source:      source,
+		SourceRef:   sourceRef,
+		Metadata:    metadata,
 	}
 	written, err := sm.recordDAO.CreateIfSourceAbsent(ctx, record)
 	if err != nil {
@@ -149,4 +152,9 @@ func (sm *SessionManager) AppendRecordWithSource(
 		return nil, nil
 	}
 	return record, nil
+}
+
+func chatRecordContentHash(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return hex.EncodeToString(sum[:])
 }

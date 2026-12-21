@@ -252,15 +252,24 @@ func (s *Service) ProposePluginMemory(ctx context.Context, proposal modules.Plug
 	if proposal.SubjectUserID != nil {
 		subject = fmt.Sprintf("%d", *proposal.SubjectUserID)
 	}
-	idempotency := strings.Join([]string{proposal.PluginPPID, proposal.ChatAreaID, subject, proposal.DedupeKey}, ":")
+	dedupePart := proposal.DedupeKey
+	if dedupePart == "" {
+		sum := sha256.Sum256([]byte(strings.Join([]string{proposal.ExecutionID, string(proposal.Kind), proposal.Content}, "\x00")))
+		dedupePart = "execution:" + hex.EncodeToString(sum[:])
+	}
+	idempotency := strings.Join([]string{proposal.PluginPPID, proposal.ChatAreaID, subject, dedupePart}, ":")
 	item := modules.MemoryItem{
 		Scope: modules.ScopeChatArea, ChatAreaID: proposal.ChatAreaID, SubjectUserID: proposal.SubjectUserID,
 		Kind: proposal.Kind, FactKey: proposal.DedupeKey, Content: proposal.Content,
 		Status: modules.StatusActive, Confidence: 1, Importance: proposal.Importance,
-		PluginPPID: proposal.PluginPPID, PluginExecutionID: proposal.ExecutionID,
+		PluginPPID: proposal.PluginPPID, PluginExecutionID: stringPtr(proposal.ExecutionID),
 		IdempotencyKey: idempotency, ExpiresAt: expires,
 	}
+	if err := s.prepareMemoryItem(ctx, &item); err != nil {
+		return err
+	}
 	source := newSource(nil, "", proposal.ExecutionID, proposal.Content, time.Now())
+	source.SourceType = "plugin"
 	return s.dao.UpsertMemory(ctx, &item, &source, chatNamespace(proposal.ChatAreaID))
 }
 
@@ -268,7 +277,7 @@ func (s *Service) ManagePersona(ctx context.Context, isAdmin bool, item modules.
 	if !isAdmin {
 		return ErrPermission
 	}
-	if item.Layer != "core" && item.Layer != "learned_style" {
+	if item.Layer != "core" && item.Layer != "learned_style" && item.Layer != "autobiographical" {
 		return ErrInvalidProposal
 	}
 	item.Content = strings.TrimSpace(item.Content)
@@ -302,8 +311,13 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 	}
 	ctx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
+	policy, err := s.dao.GetPolicy(ctx, req.ChatAreaID)
+	if err != nil {
+		return modules.RecallBundle{}, err
+	}
 
 	kinds := consumerKinds(req.Consumer, req.AllowedKinds)
+	subjectUserIDs := recallSubjectUserIDs(req)
 	allowDurable := len(kinds) > 0
 	type result struct {
 		name  string
@@ -317,7 +331,7 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 			ch <- result{name: "lexical"}
 			return
 		}
-		items, err := s.lexicalCandidates(ctx, req.ChatAreaID, req.Query, kinds, 30)
+		items, err := s.lexicalCandidates(ctx, req.ChatAreaID, req.Query, subjectUserIDs, kinds, 30)
 		ch <- result{name: "lexical", items: items, err: err}
 	}()
 	go func() {
@@ -325,7 +339,7 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 			ch <- result{name: "recent"}
 			return
 		}
-		items, err := s.dao.RecentMemory(ctx, req.ChatAreaID, kinds, 30)
+		items, err := s.dao.RecentMemory(ctx, req.ChatAreaID, subjectUserIDs, kinds, 30)
 		ch <- result{name: "recent", items: items, err: err}
 	}()
 	go func() {
@@ -367,7 +381,7 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 		for _, hit := range dense {
 			ids = append(ids, hit.ID)
 		}
-		if items, err := s.dao.GetMemoryByIDs(ctx, req.ChatAreaID, ids); err == nil {
+		if items, err := s.dao.GetMemoryByIDs(ctx, req.ChatAreaID, subjectUserIDs, ids); err == nil {
 			for _, item := range items {
 				itemByID[item.ID] = item
 			}
@@ -384,8 +398,16 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 		score float64
 	}
 	scoredItems := make([]scored, 0, len(itemByID))
+	now := time.Now()
 	for id, item := range itemByID {
-		score := ranks[id] + item.Confidence*0.008 + item.Importance*0.008
+		strength := modules.EffectiveStrength(item, now)
+		if strength <= policy.DormantThreshold {
+			continue
+		}
+		score := ranks[id] + item.Confidence*0.008 + item.Importance*0.008 + strength*0.012
+		if strength >= policy.ProtectionLine || modules.IsPinned(item) {
+			score += 0.004
+		}
 		scoredItems = append(scoredItems, scored{item: item, score: score})
 	}
 	sort.Slice(scoredItems, func(i, j int) bool { return scoredItems[i].score > scoredItems[j].score })
@@ -399,7 +421,7 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 			personas = nil
 		}
 		for _, p := range personas {
-			if p.Layer != "core" && p.Layer != "learned_style" {
+			if p.Layer != "core" && p.Layer != "learned_style" && p.Layer != "autobiographical" {
 				continue
 			}
 			entry := modules.RecallEntry{ID: p.ID, Kind: modules.KindFact, Content: p.Content, Source: "persona:" + p.Layer, Confidence: p.Confidence, Importance: 1}
@@ -418,9 +440,12 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 	}
 	selectedIDs := make([]string, 0, len(scoredItems))
 	for _, sc := range scoredItems {
+		strength := modules.EffectiveStrength(sc.item, now)
 		entry := modules.RecallEntry{
 			ID: sc.item.ID, Kind: sc.item.Kind, Content: sc.item.Content, Source: "memory", Confidence: sc.item.Confidence,
-			Importance: sc.item.Importance, Score: sc.score, ExpiresAt: sc.item.ExpiresAt,
+			Importance: sc.item.Importance, Strength: strength,
+			Protected: strength >= policy.ProtectionLine || modules.IsPinned(sc.item), Pinned: modules.IsPinned(sc.item),
+			Score: sc.score, ExpiresAt: sc.item.ExpiresAt,
 		}
 		if !addEntryWithinBudget(&bundle, &bundle.Items, entry, req.TokenBudget) {
 			break
@@ -452,14 +477,14 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 	return bundle, nil
 }
 
-func (s *Service) lexicalCandidates(ctx context.Context, areaID, query string, kinds []modules.MemoryKind, limit int) ([]modules.MemoryItem, error) {
+func (s *Service) lexicalCandidates(ctx context.Context, areaID, query string, subjectUserIDs []int64, kinds []modules.MemoryKind, limit int) ([]modules.MemoryItem, error) {
 	terms := queryTerms(query)
 	if len(terms) == 0 {
 		return nil, nil
 	}
 	seen := make(map[string]modules.MemoryItem)
 	for _, term := range terms {
-		items, err := s.dao.SearchMemory(ctx, areaID, term, kinds, limit)
+		items, err := s.dao.SearchMemory(ctx, areaID, term, subjectUserIDs, kinds, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -564,16 +589,19 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 		}
 		item := modules.MemoryItem{
 			Scope: modules.ScopeChatArea, ChatAreaID: job.ChatAreaID, SubjectUserID: proposal.SubjectUserID,
-			Kind: proposal.Kind, FactKey: proposal.FactKey, Content: proposal.Content,
+			Kind: proposal.Kind, Layer: proposal.Layer, FactKey: proposal.FactKey, Content: proposal.Content,
 			Status: modules.StatusActive, Confidence: proposal.Confidence, Importance: proposal.Importance, ExpiresAt: expires,
 		}
+		if err := s.prepareMemoryItem(ctx, &item); err != nil {
+			return err
+		}
 		fingerprint := sha256.Sum256([]byte(strings.Join([]string{
-			job.ChatAreaID, string(proposal.Kind), proposal.FactKey, proposal.Content,
+			job.ID, job.ChatAreaID, string(proposal.Kind), proposal.FactKey, proposal.Content,
 		}, "\x00")))
 		item.IdempotencyKey = "formation:" + hex.EncodeToString(fingerprint[:])
-		sources := make([]modules.MemorySource, 0, len(formationMessages))
-		for _, message := range formationMessages {
-			sources = append(sources, sourceFromWorkingMessage(message))
+		sources := formationProposalSources(proposal, formationMessages)
+		if len(proposal.SourceRefs) > 0 && len(sources) == 0 {
+			continue
 		}
 		if err := s.dao.UpsertMemorySources(ctx, &item, sources, chatNamespace(job.ChatAreaID)); err != nil {
 			return err
@@ -582,7 +610,7 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 	if state == nil {
 		state = &modules.MemoryWorkingState{ChatAreaID: job.ChatAreaID}
 	}
-	state.Summary = strings.TrimSpace(summary)
+	state.Summary = sanitizeFormationSummary(summary, existing)
 	state.MessageCount += len(formationMessages)
 	for _, message := range formationMessages {
 		if recordID := workingChatRecordID(message); recordID > state.CoveredChatRecordID {
@@ -611,18 +639,24 @@ func (s *Service) outboxLoop() {
 			jobs, err := s.dao.ClaimOutbox(ctx, 50, s.conf.Lease)
 			if err == nil {
 				for _, job := range jobs {
-					var runErr error
-					if job.Operation == modules.OutboxDelete {
-						runErr = s.indexer.Delete(ctx, job.Namespace, job.MemoryItemID)
-					} else {
-						runErr = s.indexer.Upsert(ctx, job.Namespace, job.MemoryItemID, job.Content)
-					}
+					runErr := s.processOutbox(ctx, &job)
 					_ = s.dao.FinishOutbox(context.Background(), job.ID, runErr)
 				}
 			}
 			cancel()
 		}
 	}
+}
+
+func (s *Service) processOutbox(ctx context.Context, job *modules.MemoryIndexOutbox) error {
+	operation, content, err := s.dao.ResolveIndexState(ctx, job.MemoryItemID)
+	if err != nil {
+		return err
+	}
+	if operation == modules.OutboxDelete {
+		return s.indexer.Delete(ctx, job.Namespace, job.MemoryItemID)
+	}
+	return s.indexer.Upsert(ctx, job.Namespace, job.MemoryItemID, content)
 }
 
 func (s *Service) gcLoop() {
@@ -635,7 +669,7 @@ func (s *Service) gcLoop() {
 			return
 		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			_, _ = s.dao.ExpireItems(ctx, time.Now(), 500)
+			_ = s.RunGC(ctx, time.Now())
 			cancel()
 		}
 	}
@@ -650,7 +684,9 @@ func (s *Service) DisableMemory(ctx context.Context, id string) error {
 }
 
 func (s *Service) ListMemory(ctx context.Context, chatAreaID, ppid, executionID, kind, status string, limit, offset int) ([]modules.MemoryItem, int64, error) {
-	return s.dao.ListMemory(ctx, chatAreaID, ppid, executionID, kind, status, limit, offset)
+	items, total, err := s.dao.ListMemory(ctx, chatAreaID, ppid, executionID, kind, status, limit, offset)
+	decorateEffectiveStrength(items, time.Now())
+	return items, total, err
 }
 
 func (s *Service) ListSources(ctx context.Context, memoryItemID string) ([]modules.MemorySource, error) {
@@ -716,7 +752,7 @@ func (s *Service) AddMemory(ctx context.Context, isAdmin bool, item modules.Memo
 	if item.Content == "" || utf8.RuneCountInString(item.Content) > 500 || isSensitive(item.Content) {
 		return ErrInvalidProposal
 	}
-	if item.Kind != modules.KindFact && item.Kind != modules.KindEpisode && item.Kind != modules.KindState && item.Kind != modules.KindGroupCulture && item.Kind != modules.KindLegacySummary {
+	if item.Kind != modules.KindFact && item.Kind != modules.KindProfile && item.Kind != modules.KindEpisode && item.Kind != modules.KindRelationship && item.Kind != modules.KindState && item.Kind != modules.KindGroupCulture && item.Kind != modules.KindLegacySummary {
 		return ErrInvalidProposal
 	}
 	if item.Kind == modules.KindState && item.ExpiresAt == nil {
@@ -730,7 +766,11 @@ func (s *Service) AddMemory(ctx context.Context, isAdmin bool, item modules.Memo
 	if item.Importance <= 0 || item.Importance > 1 {
 		item.Importance = 0.5
 	}
+	if err := s.prepareMemoryItem(ctx, &item); err != nil {
+		return err
+	}
 	source := newSource(nil, "", "", item.Content, time.Now())
+	source.SourceType = "admin"
 	return s.dao.UpsertMemory(ctx, &item, &source, chatNamespace(item.ChatAreaID))
 }
 
@@ -742,7 +782,10 @@ func (s *Service) SavePolicy(ctx context.Context, policy *modules.MemoryPolicy) 
 	if policy == nil || policy.WorkingTTLSeconds <= 0 || policy.WorkingTTLSeconds > int64((30*24*time.Hour).Seconds()) ||
 		policy.WorkingWindow <= 0 || policy.WorkingWindow > 1000 || policy.FormationThreshold <= 0 ||
 		policy.IdleFormationSeconds < 0 || (policy.PluginOutput != "working" && policy.PluginOutput != "none") ||
-		(policy.PluginLongTerm != "explicit" && policy.PluginLongTerm != "extract") {
+		(policy.PluginLongTerm != "explicit" && policy.PluginLongTerm != "extract") ||
+		policy.ShortDecayDays < 0 || policy.ShortDecayDays > 365 || policy.LongDecayDays < 0 || policy.LongDecayDays > 3650 ||
+		policy.ProtectionLine < 0 || policy.ProtectionLine > 1 || policy.DormantThreshold < 0 || policy.DormantThreshold >= 1 ||
+		policy.DormantGraceDays < 0 || policy.DormantGraceDays > 365 {
 		return ErrInvalidProposal
 	}
 	if policy.ScopeKey == "" {
@@ -807,14 +850,138 @@ func (s *Service) SavePluginPolicy(ctx context.Context, policy *modules.PluginMe
 	return s.dao.SavePluginPolicy(ctx, policy)
 }
 
+// RunGC advances explicit TTL expiry and the social-memory lifecycle. Dormant
+// items retain their full auditable text in PostgreSQL but leave RAG and all
+// model context until a user pins or explicitly restores them.
+func (s *Service) RunGC(ctx context.Context, now time.Time) error {
+	if _, err := s.dao.ExpireItems(ctx, now, 500); err != nil {
+		return err
+	}
+	items, err := s.dao.ListDecayCandidates(ctx, 500)
+	if err != nil {
+		return err
+	}
+	policies := make(map[string]modules.MemoryPolicy)
+	for _, item := range items {
+		policy, ok := policies[item.ChatAreaID]
+		if !ok {
+			policy, err = s.dao.GetPolicy(ctx, item.ChatAreaID)
+			if err != nil {
+				return err
+			}
+			policies[item.ChatAreaID] = policy
+		}
+		if item.Status == modules.StatusDormant {
+			if item.GraceExpiresAt != nil && !item.GraceExpiresAt.After(now) {
+				if err := s.dao.ExpireDormantMemory(ctx, item.ID, now); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		strength := modules.EffectiveStrength(item, now)
+		if !modules.IsPinned(item) && strength <= policy.DormantThreshold {
+			graceExpiresAt := now.Add(time.Duration(policy.DormantGraceDays) * 24 * time.Hour)
+			if err := s.dao.MarkMemoryDormant(ctx, item.ID, strength, now, graceExpiresAt); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) ListUserMemory(ctx context.Context, chatAreaID string, userID int64, limit, offset int) ([]modules.MemoryItem, int64, error) {
+	if chatAreaID == "" || userID == 0 {
+		return nil, 0, ErrInvalidScope
+	}
+	items, total, err := s.dao.ListUserMemory(ctx, chatAreaID, userID, limit, offset)
+	decorateEffectiveStrength(items, time.Now())
+	return items, total, err
+}
+
+func (s *Service) SetMemoryPinned(ctx context.Context, actorUserID int64, isAdmin bool, id string, pinned bool) error {
+	item, err := s.dao.GetMemoryByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !isAdmin && (item.SubjectUserID == nil || *item.SubjectUserID != actorUserID) {
+		return ErrPermission
+	}
+	return s.dao.SetMemoryPinned(ctx, id, pinned)
+}
+
+func (s *Service) CorrectUserMemory(ctx context.Context, actorUserID int64, isAdmin bool, id, content string) (*modules.MemoryItem, error) {
+	item, err := s.dao.GetMemoryByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !isAdmin && (item.SubjectUserID == nil || *item.SubjectUserID != actorUserID) {
+		return nil, ErrPermission
+	}
+	content = strings.TrimSpace(content)
+	if content == "" || utf8.RuneCountInString(content) > 500 || isSensitive(content) {
+		return nil, ErrInvalidProposal
+	}
+	source := newSource(nil, "", "", content, time.Now())
+	source.SourceType = "user_correction"
+	return s.dao.CorrectMemory(ctx, id, content, source)
+}
+
+func (s *Service) RevokeChatRecordSources(ctx context.Context, recordID int64, actorUserID int64, reason string) (int64, error) {
+	if recordID <= 0 {
+		return 0, ErrInvalidProposal
+	}
+	return s.dao.RevokeChatRecordSources(ctx, recordID, actorUserID, strings.TrimSpace(reason))
+}
+
+func (s *Service) prepareMemoryItem(ctx context.Context, item *modules.MemoryItem) error {
+	policy, err := s.dao.GetPolicy(ctx, item.ChatAreaID)
+	if err != nil {
+		return err
+	}
+	if item.Layer == "" {
+		item.Layer = modules.DefaultLayerForKind(item.Kind)
+	}
+	if item.Layer != modules.LayerShort && item.Layer != modules.LayerLong {
+		return ErrInvalidProposal
+	}
+	if item.Strength <= 0 || item.Strength > 1 {
+		item.Strength = 1
+	}
+	if item.StrengthUpdatedAt.IsZero() {
+		item.StrengthUpdatedAt = time.Now()
+	}
+	if item.DecayDays <= 0 {
+		if item.Layer == modules.LayerShort {
+			item.DecayDays = policy.ShortDecayDays
+		} else {
+			item.DecayDays = policy.LongDecayDays
+		}
+	}
+	return nil
+}
+
+func decorateEffectiveStrength(items []modules.MemoryItem, now time.Time) {
+	for i := range items {
+		items[i].EffectiveStrength = modules.EffectiveStrength(items[i], now)
+	}
+}
+
 func chatNamespace(chatAreaID string) string { return "chat_area:" + chatAreaID }
 
 func newSource(recordID *int64, messageID, executionID, content string, at time.Time) modules.MemorySource {
 	sum := sha256.Sum256([]byte(content))
 	return modules.MemorySource{
-		ChatRecordID: recordID, OneBotMessageID: messageID, PluginExecutionID: executionID,
-		SourceTime: at, ContentHash: hex.EncodeToString(sum[:]),
+		ChatRecordID: recordID, OneBotMessageID: messageID, PluginExecutionID: stringPtr(executionID),
+		SourceType: "conversation", SourceTime: at, ContentHash: hex.EncodeToString(sum[:]),
 	}
+}
+
+func stringPtr(value string) *string {
+	if value == "" {
+		return nil
+	}
+	return &value
 }
 
 func sourceFromWorkingMessage(message modules.WorkingMessage) modules.MemorySource {
@@ -826,7 +993,32 @@ func sourceFromWorkingMessage(message modules.WorkingMessage) modules.MemorySour
 	if message.Source == "plugin" {
 		executionID = message.SourceRef
 	}
-	return newSource(recordID, message.MessageID, executionID, message.Content, message.CreatedAt)
+	source := newSource(recordID, message.MessageID, executionID, message.Content, message.CreatedAt)
+	if message.Source != "" {
+		source.SourceType = message.Source
+	}
+	return source
+}
+
+func formationProposalSources(proposal modules.FormationProposal, messages []modules.WorkingMessage) []modules.MemorySource {
+	if len(proposal.SourceRefs) == 0 {
+		sources := make([]modules.MemorySource, 0, len(messages))
+		for _, message := range messages {
+			sources = append(sources, sourceFromWorkingMessage(message))
+		}
+		return sources
+	}
+	wanted := make(map[string]struct{}, len(proposal.SourceRefs))
+	for _, ref := range proposal.SourceRefs {
+		wanted[strings.TrimSpace(ref)] = struct{}{}
+	}
+	sources := make([]modules.MemorySource, 0, len(wanted))
+	for i, message := range messages {
+		if _, ok := wanted[fmt.Sprintf("m%d", i+1)]; ok {
+			sources = append(sources, sourceFromWorkingMessage(message))
+		}
+	}
+	return sources
 }
 
 func workingChatRecordID(message modules.WorkingMessage) int64 {
@@ -855,6 +1047,18 @@ func sanitizeWorkingContent(s string) string {
 	return s
 }
 
+func sanitizeFormationSummary(candidate, existing string) string {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" || isSensitive(candidate) {
+		return strings.TrimSpace(existing)
+	}
+	runes := []rune(candidate)
+	if len(runes) > 2000 {
+		candidate = string(runes[:2000])
+	}
+	return candidate
+}
+
 var sensitivePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(password|passwd|token|cookie|authorization|secret|api[_-]?key)\s*[:=]\s*\S+`),
 	regexp.MustCompile(`(?i)base64://[A-Za-z0-9+/=]{32,}`),
@@ -876,7 +1080,7 @@ func validateFormationProposal(p modules.FormationProposal) error {
 	if p.Action != "add" && p.Action != "update" && p.Action != "supersede" {
 		return ErrInvalidProposal
 	}
-	if p.Kind != modules.KindFact && p.Kind != modules.KindEpisode && p.Kind != modules.KindState && p.Kind != modules.KindGroupCulture {
+	if p.Kind != modules.KindFact && p.Kind != modules.KindProfile && p.Kind != modules.KindEpisode && p.Kind != modules.KindRelationship && p.Kind != modules.KindState && p.Kind != modules.KindGroupCulture {
 		return ErrInvalidProposal
 	}
 	p.Content = strings.TrimSpace(p.Content)
@@ -889,6 +1093,9 @@ func validateFormationProposal(p modules.FormationProposal) error {
 	if p.Kind == modules.KindState && p.TTLSeconds <= 0 {
 		return ErrInvalidProposal
 	}
+	if p.Layer != "" && p.Layer != modules.LayerShort && p.Layer != modules.LayerLong {
+		return ErrInvalidProposal
+	}
 	return nil
 }
 
@@ -896,11 +1103,11 @@ func consumerKinds(consumer modules.Consumer, requested []modules.MemoryKind) []
 	var allowed []modules.MemoryKind
 	switch consumer {
 	case modules.ConsumerRelevance:
-		allowed = []modules.MemoryKind{modules.KindFact, modules.KindEpisode, modules.KindGroupCulture}
+		allowed = []modules.MemoryKind{modules.KindFact, modules.KindProfile, modules.KindEpisode, modules.KindGroupCulture}
 	case modules.ConsumerModeration:
 		allowed = []modules.MemoryKind{modules.KindGroupCulture}
 	default:
-		allowed = []modules.MemoryKind{modules.KindFact, modules.KindEpisode, modules.KindState, modules.KindGroupCulture, modules.KindLegacySummary}
+		allowed = []modules.MemoryKind{modules.KindFact, modules.KindProfile, modules.KindEpisode, modules.KindRelationship, modules.KindState, modules.KindGroupCulture, modules.KindLegacySummary}
 	}
 	if len(requested) == 0 {
 		return allowed
@@ -918,7 +1125,33 @@ func consumerKinds(consumer modules.Consumer, requested []modules.MemoryKind) []
 	return filtered
 }
 
+// recallSubjectUserIDs builds the only member-level subjects that a recall is
+// allowed to see. Group-level memories (subject_user_id IS NULL) remain visible
+// in the DAO; memories about other group members never enter the candidate set.
+func recallSubjectUserIDs(req modules.RecallRequest) []int64 {
+	seen := make(map[int64]struct{}, len(req.ParticipantUserIDs)+1)
+	result := make([]int64, 0, len(req.ParticipantUserIDs)+1)
+	add := func(userID int64) {
+		if userID == 0 {
+			return
+		}
+		if _, exists := seen[userID]; exists {
+			return
+		}
+		seen[userID] = struct{}{}
+		result = append(result, userID)
+	}
+	add(req.CurrentUserID)
+	for _, userID := range req.ParticipantUserIDs {
+		add(userID)
+	}
+	return result
+}
+
 func consumerAllowsItem(consumer modules.Consumer, item modules.MemoryItem) bool {
+	if item.Kind == modules.KindRelationship && consumer != modules.ConsumerAgent {
+		return false
+	}
 	if (consumer == modules.ConsumerModeration || consumer == modules.ConsumerRelevance) && item.PluginPPID != "" {
 		return false
 	}

@@ -24,6 +24,7 @@ export interface LongTermMemoryResp { id: string; chat_area_id: string; hot_area
 
 export interface PromptResp { id: string; name: string; content: string; type: string; is_active: boolean; is_system: boolean; created_at: string }
 export interface AddPromptReq { name: string; content: string; type: string; is_active: boolean }
+export interface PromptPreviewResp { version: string; hash: string; bytes: number; runes: number; estimated_tokens: number; warnings: string[]; content: string }
 
 export interface SessionResp { id: string; chat_area_id: string; model: string; token_usage: number; meta_data: Record<string, any>; created_at: string }
 
@@ -113,14 +114,19 @@ export const memoryApi = {
 export interface MemoryV2Item {
   id: string; scope: string; chat_area_id?: string; subject_user_id?: number; kind: string
   fact_key?: string; content: string; status: string; confidence: number; importance: number
-  version: number; plugin_ppid?: string; plugin_execution_id?: string; expires_at?: string; created_at: string
+  layer: 'short' | 'long'; version: number; supersedes_id?: string
+  plugin_ppid?: string; plugin_execution_id?: string; expires_at?: string; created_at: string
+  strength: number; effective_strength: number; decay_days: number; protection: number
+  reinforcement_count: number; pinned_at?: string; dormant_at?: string; grace_expires_at?: string
 }
 export interface MemoryV2Policy {
   id?: string; scope_key?: string; chat_area_id?: string; working_ttl_seconds: number
   working_window: number; formation_threshold: number; idle_formation_seconds: number
+  short_decay_days: number; long_decay_days: number; protection_line: number
+  dormant_threshold: number; dormant_grace_days: number
   plugin_output: 'working' | 'none'; plugin_long_term: 'explicit' | 'extract'; enabled: boolean
 }
-export interface PersonaV2Item { id?: string; layer: 'core' | 'learned_style'; content: string; status: string; confidence: number; source?: string }
+export interface PersonaV2Item { id?: string; layer: 'core' | 'learned_style' | 'autobiographical'; content: string; status: string; confidence: number; source?: string }
 export interface PluginMemoryV2Policy { id?: string; plugin_ppid: string; output: 'working' | 'none'; long_term: 'explicit' | 'extract' }
 
 export const memoryV2Api = {
@@ -129,6 +135,10 @@ export const memoryV2Api = {
   add: (data: Partial<MemoryV2Item>) => client.post('/memory-v2/items', data),
   sources: (id: string) => client.get(`/memory-v2/items/${id}/sources`),
   disable: (id: string) => client.delete(`/memory-v2/items/${id}`),
+  pin: (id: string, pinned: boolean) => client.post(`/memory-v2/items/${id}/pin`, { pinned }),
+  correct: (id: string, content: string) => client.post(`/memory-v2/items/${id}/correct`, { content }),
+  listUser: (userID: number, chatAreaID: string) => client.get(`/memory-v2/users/${userID}/items`, { params: { chat_area_id: chatAreaID } }),
+  forgetEvidence: (recordID: number, reason = '') => client.post(`/memory-v2/evidence/chat-records/${recordID}/forget`, null, { params: { reason } }),
   getPolicy: (chatAreaID: string) => client.get(`/memory-v2/policies/${chatAreaID || '_global'}`),
   savePolicy: (chatAreaID: string, data: MemoryV2Policy) => client.put(`/memory-v2/policies/${chatAreaID || '_global'}`, data),
   listPersona: () => client.get('/memory-v2/persona'),
@@ -145,6 +155,7 @@ export const memoryV2Api = {
 // ======== Prompts ========
 export const promptApi = {
   list: () => client.get('/prompts'),
+  preview: () => client.get('/prompts/preview'),
   create: (data: AddPromptReq) => client.post('/prompts', data),
   update: (id: string, data: AddPromptReq) => client.put(`/prompts/${id}`, data),
   delete: (id: string) => client.delete(`/prompts/${id}`),

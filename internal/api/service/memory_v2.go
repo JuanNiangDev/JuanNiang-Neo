@@ -93,6 +93,89 @@ func (s *Service) DisableMemoryV2Item(ctx context.Context, c *app.RequestContext
 	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, nil))
 }
 
+func (s *Service) PinMemoryV2Item(ctx context.Context, c *app.RequestContext) {
+	if s.memoryV2Unavailable(c) {
+		return
+	}
+	var request struct {
+		Pinned bool `json:"pinned"`
+	}
+	if err := c.BindJSON(&request); err != nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.BindJSONErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
+		return
+	}
+	if err := s.MemoryV2.Service.SetMemoryPinned(ctx, 0, true, c.Param("id"), request.Pinned); err != nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
+		return
+	}
+	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, nil))
+}
+
+func (s *Service) CorrectMemoryV2Item(ctx context.Context, c *app.RequestContext) {
+	if s.memoryV2Unavailable(c) {
+		return
+	}
+	var request struct {
+		Content string `json:"content"`
+	}
+	if err := c.BindJSON(&request); err != nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.BindJSONErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
+		return
+	}
+	item, err := s.MemoryV2.Service.CorrectUserMemory(ctx, 0, true, c.Param("id"), request.Content)
+	if err != nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.BindJSONErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
+		return
+	}
+	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, item))
+}
+
+func (s *Service) ListUserMemoryV2Items(ctx context.Context, c *app.RequestContext) {
+	if s.memoryV2Unavailable(c) {
+		return
+	}
+	userID, err := strconv.ParseInt(c.Param("userID"), 10, 64)
+	if err != nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.BindJSONErr, dto.ErrorDetail{ErrorDetail: "invalid userID"}))
+		return
+	}
+	items, total, err := s.MemoryV2.Service.ListUserMemory(
+		ctx, string(c.Query("chat_area_id")), userID,
+		memoryV2IntQuery(c, "limit", 100), memoryV2IntQuery(c, "offset", 0),
+	)
+	if err != nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
+		return
+	}
+	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, map[string]any{"total": total, "list": items}))
+}
+
+func (s *Service) ForgetMemoryV2Evidence(ctx context.Context, c *app.RequestContext) {
+	if s.memoryV2Unavailable(c) {
+		return
+	}
+	recordID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || recordID <= 0 {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.BindJSONErr, dto.ErrorDetail{ErrorDetail: "invalid chat record id"}))
+		return
+	}
+	if s.DAO == nil || s.DAO.ChatRecord == nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: "chat record dao unavailable"}))
+		return
+	}
+	reason := string(c.Query("reason"))
+	if err := s.DAO.ChatRecord.ForgetEvidence(ctx, recordID, 0, reason); err != nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
+		return
+	}
+	revoked, err := s.MemoryV2.Service.RevokeChatRecordSources(ctx, recordID, 0, reason)
+	if err != nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
+		return
+	}
+	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, map[string]any{"revoked_sources": revoked}))
+}
+
 func (s *Service) GetMemoryV2Policy(ctx context.Context, c *app.RequestContext) {
 	if s.memoryV2Unavailable(c) {
 		return

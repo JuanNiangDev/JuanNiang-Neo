@@ -69,6 +69,7 @@ func (d *Dao) GetPolicy(ctx context.Context, chatAreaID string) (modules.MemoryP
 	if chatAreaID != "" {
 		err := d.db.WithContext(ctx).Where("scope_key = ?", "chat_area:"+chatAreaID).First(&policy).Error
 		if err == nil {
+			modules.NormalizePolicy(&policy)
 			return policy, nil
 		}
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -77,6 +78,7 @@ func (d *Dao) GetPolicy(ctx context.Context, chatAreaID string) (modules.MemoryP
 	}
 	err := d.db.WithContext(ctx).Where("scope_key = ?", "global").First(&policy).Error
 	if err == nil {
+		modules.NormalizePolicy(&policy)
 		return policy, nil
 	}
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -91,6 +93,11 @@ func (d *Dao) GetPolicy(ctx context.Context, chatAreaID string) (modules.MemoryP
 		IdleFormationSeconds: 120,
 		PluginOutput:         "working",
 		PluginLongTerm:       "explicit",
+		ShortDecayDays:       modules.DefaultShortDecayDays,
+		LongDecayDays:        modules.DefaultLongDecayDays,
+		ProtectionLine:       modules.DefaultProtectionLine,
+		DormantThreshold:     modules.DefaultDormantThreshold,
+		DormantGraceDays:     modules.DefaultDormantGraceDays,
 		Enabled:              true,
 	}
 	if err := d.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&policy).Error; err != nil {
@@ -99,16 +106,22 @@ func (d *Dao) GetPolicy(ctx context.Context, chatAreaID string) (modules.MemoryP
 	if err := d.db.WithContext(ctx).Where("scope_key = ?", "global").First(&policy).Error; err != nil {
 		return policy, err
 	}
+	modules.NormalizePolicy(&policy)
 	return policy, nil
 }
 
 func (d *Dao) SavePolicy(ctx context.Context, policy *modules.MemoryPolicy) error {
+	modules.NormalizePolicy(policy)
 	if policy.ID == "" {
 		policy.ID = uuid.NewString()
 	}
 	return d.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "scope_key"}},
-		DoUpdates: clause.AssignmentColumns([]string{"chat_area_id", "working_ttl_seconds", "working_window", "formation_threshold", "idle_formation_seconds", "plugin_output", "plugin_long_term", "enabled", "updated_at"}),
+		Columns: []clause.Column{{Name: "scope_key"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"chat_area_id", "working_ttl_seconds", "working_window", "formation_threshold", "idle_formation_seconds",
+			"plugin_output", "plugin_long_term", "short_decay_days", "long_decay_days", "protection_line",
+			"dormant_threshold", "dormant_grace_days", "enabled", "updated_at",
+		}),
 	}).Create(policy).Error
 }
 
@@ -280,12 +293,28 @@ func (d *Dao) UpsertMemory(ctx context.Context, item *modules.MemoryItem, source
 // 一并关联到原子记忆。来源 ID 按记忆和外部来源确定性生成，重试不会重复。
 func (d *Dao) UpsertMemorySources(ctx context.Context, item *modules.MemoryItem, sources []modules.MemorySource, namespace string) error {
 	return d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := time.Now()
+		normalizeMemoryItem(item, now)
 		if item.IdempotencyKey != "" {
 			var existing modules.MemoryItem
 			err := tx.Where("idempotency_key = ?", item.IdempotencyKey).First(&existing).Error
 			if err == nil {
-				item.ID = existing.ID
-				return createMemorySources(tx, item.ID, sources)
+				if existing.Content == item.Content && (existing.Status == modules.StatusActive || existing.Status == modules.StatusDormant) {
+					item.ID = existing.ID
+					created, createErr := createMemorySources(tx, item.ID, sources)
+					if createErr != nil {
+						return createErr
+					}
+					if created > 0 {
+						return reinforceMemory(tx, item.ID, item, namespace, now)
+					}
+					return nil
+				}
+				// A stable dedupe key identifies the logical fact, not an immutable
+				// value. Move the key to the new active version when content changes.
+				if err := tx.Model(&existing).Update("idempotency_key", "").Error; err != nil {
+					return err
+				}
 			}
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
@@ -302,8 +331,8 @@ func (d *Dao) UpsertMemorySources(ctx context.Context, item *modules.MemoryItem,
 		}
 
 		if item.FactKey != "" {
-			q := tx.Where("scope = ? AND chat_area_id = ? AND fact_key = ? AND status = ?",
-				item.Scope, item.ChatAreaID, item.FactKey, modules.StatusActive)
+			q := tx.Where("scope = ? AND chat_area_id = ? AND fact_key = ? AND status IN ?",
+				item.Scope, item.ChatAreaID, item.FactKey, []modules.MemoryStatus{modules.StatusActive, modules.StatusDormant})
 			if item.SubjectUserID == nil {
 				q = q.Where("subject_user_id IS NULL")
 			} else {
@@ -313,18 +342,25 @@ func (d *Dao) UpsertMemorySources(ctx context.Context, item *modules.MemoryItem,
 			err := q.Order("version DESC").First(&old).Error
 			if err == nil {
 				if old.Content == item.Content {
-					if err := tx.Model(&old).Updates(map[string]any{
-						"confidence": item.Confidence, "importance": item.Importance, "expires_at": item.ExpiresAt, "updated_at": time.Now(),
-					}).Error; err != nil {
-						return err
-					}
 					item.ID = old.ID
-					return createMemorySources(tx, item.ID, sources)
+					created, createErr := createMemorySources(tx, item.ID, sources)
+					if createErr != nil {
+						return createErr
+					}
+					if created > 0 {
+						return reinforceMemory(tx, item.ID, item, namespace, now)
+					}
+					return tx.Model(&old).Updates(map[string]any{
+						"confidence": item.Confidence, "importance": item.Importance, "expires_at": item.ExpiresAt, "updated_at": now,
+					}).Error
 				}
 				if err := tx.Model(&old).Update("status", modules.StatusSuperseded).Error; err != nil {
 					return err
 				}
-				item.SupersedesID = old.ID
+				if err := enqueueDeletes(tx, []string{old.ID}); err != nil {
+					return err
+				}
+				item.SupersedesID = stringPtr(old.ID)
 				item.Version = old.Version + 1
 			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
@@ -333,7 +369,7 @@ func (d *Dao) UpsertMemorySources(ctx context.Context, item *modules.MemoryItem,
 		if err := tx.Create(item).Error; err != nil {
 			return err
 		}
-		if err := createMemorySources(tx, item.ID, sources); err != nil {
+		if _, err := createMemorySources(tx, item.ID, sources); err != nil {
 			return err
 		}
 		outbox := modules.MemoryIndexOutbox{
@@ -344,7 +380,39 @@ func (d *Dao) UpsertMemorySources(ctx context.Context, item *modules.MemoryItem,
 	})
 }
 
-func createMemorySources(tx *gorm.DB, memoryItemID string, sources []modules.MemorySource) error {
+func normalizeMemoryItem(item *modules.MemoryItem, now time.Time) {
+	if item.Layer == "" {
+		item.Layer = modules.DefaultLayerForKind(item.Kind)
+	}
+	if item.Strength <= 0 || item.Strength > 1 {
+		item.Strength = 1
+	}
+	if item.StrengthUpdatedAt.IsZero() {
+		item.StrengthUpdatedAt = now
+	}
+	if item.DecayDays <= 0 {
+		item.DecayDays = modules.DefaultDecayDays(item.Layer)
+	}
+}
+
+func reinforceMemory(tx *gorm.DB, id string, item *modules.MemoryItem, namespace string, now time.Time) error {
+	if err := tx.Model(&modules.MemoryItem{}).Where("id = ?", id).Updates(map[string]any{
+		"confidence": item.Confidence, "importance": item.Importance, "expires_at": item.ExpiresAt,
+		"strength": 1.0, "strength_updated_at": now,
+		"reinforcement_count": gorm.Expr("reinforcement_count + 1"), "status": modules.StatusActive,
+		"dormant_at": nil, "grace_expires_at": nil, "updated_at": now,
+	}).Error; err != nil {
+		return err
+	}
+	outbox := modules.MemoryIndexOutbox{
+		ID: uuid.NewString(), MemoryItemID: id, Operation: modules.OutboxUpsert,
+		Namespace: namespace, Content: item.Content, Status: modules.JobPending, AvailableAt: now,
+	}
+	return tx.Create(&outbox).Error
+}
+
+func createMemorySources(tx *gorm.DB, memoryItemID string, sources []modules.MemorySource) (int64, error) {
+	var created int64
 	for i := range sources {
 		source := &sources[i]
 		source.MemoryItemID = memoryItemID
@@ -353,17 +421,33 @@ func createMemorySources(tx *gorm.DB, memoryItemID string, sources []modules.Mem
 			if source.ChatRecordID != nil {
 				recordID = fmt.Sprint(*source.ChatRecordID)
 			}
-			key := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s", memoryItemID, recordID, source.OneBotMessageID, source.PluginExecutionID, source.ContentHash)
+			key := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s", memoryItemID, recordID, source.OneBotMessageID, stringValue(source.PluginExecutionID), source.ContentHash)
 			source.ID = uuid.NewSHA1(uuid.NameSpaceOID, []byte(key)).String()
 		}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(source).Error; err != nil {
-			return err
+		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(source)
+		if result.Error != nil {
+			return created, result.Error
 		}
+		created += result.RowsAffected
 	}
-	return nil
+	return created, nil
 }
 
-func (d *Dao) SearchMemory(ctx context.Context, chatAreaID, query string, kinds []modules.MemoryKind, limit int) ([]modules.MemoryItem, error) {
+func stringPtr(value string) *string {
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+func stringValue(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func (d *Dao) SearchMemory(ctx context.Context, chatAreaID, query string, subjectUserIDs []int64, kinds []modules.MemoryKind, limit int) ([]modules.MemoryItem, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -371,6 +455,7 @@ func (d *Dao) SearchMemory(ctx context.Context, chatAreaID, query string, kinds 
 	q := d.db.WithContext(ctx).Model(&modules.MemoryItem{}).
 		Where("scope = ? AND chat_area_id = ? AND status = ?", modules.ScopeChatArea, chatAreaID, modules.StatusActive).
 		Where("expires_at IS NULL OR expires_at > ?", now)
+	q = scopeMemorySubjects(q, subjectUserIDs)
 	if len(kinds) > 0 {
 		q = q.Where("kind IN ?", kinds)
 	}
@@ -383,7 +468,7 @@ func (d *Dao) SearchMemory(ctx context.Context, chatAreaID, query string, kinds 
 	return items, err
 }
 
-func (d *Dao) RecentMemory(ctx context.Context, chatAreaID string, kinds []modules.MemoryKind, limit int) ([]modules.MemoryItem, error) {
+func (d *Dao) RecentMemory(ctx context.Context, chatAreaID string, subjectUserIDs []int64, kinds []modules.MemoryKind, limit int) ([]modules.MemoryItem, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -391,6 +476,7 @@ func (d *Dao) RecentMemory(ctx context.Context, chatAreaID string, kinds []modul
 		"scope = ? AND chat_area_id = ? AND status = ? AND (expires_at IS NULL OR expires_at > ?)",
 		modules.ScopeChatArea, chatAreaID, modules.StatusActive, time.Now(),
 	)
+	q = scopeMemorySubjects(q, subjectUserIDs)
 	if len(kinds) > 0 {
 		q = q.Where("kind IN ?", kinds)
 	}
@@ -399,15 +485,24 @@ func (d *Dao) RecentMemory(ctx context.Context, chatAreaID string, kinds []modul
 	return items, err
 }
 
-func (d *Dao) GetMemoryByIDs(ctx context.Context, chatAreaID string, ids []string) ([]modules.MemoryItem, error) {
+func (d *Dao) GetMemoryByIDs(ctx context.Context, chatAreaID string, subjectUserIDs []int64, ids []string) ([]modules.MemoryItem, error) {
 	if chatAreaID == "" || len(ids) == 0 {
 		return nil, nil
 	}
 	var items []modules.MemoryItem
-	err := d.db.WithContext(ctx).
+	q := d.db.WithContext(ctx).
 		Where("id IN ? AND scope = ? AND chat_area_id = ? AND status = ? AND (expires_at IS NULL OR expires_at > ?)",
-			ids, modules.ScopeChatArea, chatAreaID, modules.StatusActive, time.Now()).Find(&items).Error
+			ids, modules.ScopeChatArea, chatAreaID, modules.StatusActive, time.Now())
+	q = scopeMemorySubjects(q, subjectUserIDs)
+	err := q.Find(&items).Error
 	return items, err
+}
+
+func scopeMemorySubjects(q *gorm.DB, subjectUserIDs []int64) *gorm.DB {
+	if len(subjectUserIDs) == 0 {
+		return q.Where("subject_user_id IS NULL")
+	}
+	return q.Where("subject_user_id IS NULL OR subject_user_id IN ?", subjectUserIDs)
 }
 
 func (d *Dao) TouchMemory(ctx context.Context, ids []string) error {
@@ -487,13 +582,32 @@ func (d *Dao) FinishOutbox(ctx context.Context, id string, runErr error) error {
 	return d.db.WithContext(ctx).Model(&modules.MemoryIndexOutbox{}).Where("id = ?", id).Updates(updates).Error
 }
 
+// ResolveIndexState makes PostgreSQL authoritative at execution time. An
+// outbox row may be retried after a later supersede/pin operation; replaying
+// its historical operation verbatim could resurrect stale vectors or delete a
+// restored memory. Resolving current state makes either order converge.
+func (d *Dao) ResolveIndexState(ctx context.Context, memoryItemID string) (modules.OutboxOperation, string, error) {
+	var item modules.MemoryItem
+	err := d.db.WithContext(ctx).Unscoped().First(&item, "id = ?", memoryItemID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return modules.OutboxDelete, "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if item.DeletedAt.Valid || item.Status != modules.StatusActive || (item.ExpiresAt != nil && !item.ExpiresAt.After(time.Now())) {
+		return modules.OutboxDelete, "", nil
+	}
+	return modules.OutboxUpsert, item.Content, nil
+}
+
 func (d *Dao) ExpireItems(ctx context.Context, now time.Time, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = 500
 	}
 	var ids []string
 	if err := d.db.WithContext(ctx).Model(&modules.MemoryItem{}).
-		Where("status = ? AND expires_at IS NOT NULL AND expires_at <= ?", modules.StatusActive, now).
+		Where("status IN ? AND expires_at IS NOT NULL AND expires_at <= ?", []modules.MemoryStatus{modules.StatusActive, modules.StatusDormant}, now).
 		Limit(limit).Pluck("id", &ids).Error; err != nil {
 		return 0, err
 	}

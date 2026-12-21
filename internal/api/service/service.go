@@ -882,6 +882,20 @@ func (s *Service) ListPrompts(ctx context.Context, c *app.RequestContext) {
 	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, dto.RawPromptList2Resp(list)))
 }
 
+// PreviewPrompt 返回当前静态系统指令的编译预览、版本、hash 与冲突警告。
+func (s *Service) PreviewPrompt(ctx context.Context, c *app.RequestContext) {
+	if s.PromptMgr == nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: "PromptManager 未初始化"}))
+		return
+	}
+	preview, err := s.PromptMgr.Preview(ctx)
+	if err != nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
+		return
+	}
+	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, preview))
+}
+
 func (s *Service) AddPrompt(ctx context.Context, c *app.RequestContext) {
 	var data dto.AddPromptReq
 	if err := c.BindJSON(&data); err != nil {
