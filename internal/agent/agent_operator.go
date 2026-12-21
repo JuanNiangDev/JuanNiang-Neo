@@ -159,6 +159,9 @@ func (h *HagoCenter) CompactMemory(ctx context.Context, chatAreaID string) error
 	if h.Memory == nil {
 		return fmt.Errorf("memory 未初始化")
 	}
+	if !h.legacyMemoryWritesEnabled() {
+		return fmt.Errorf("Memory V1 写入已由 MEMORY_V1_WRITE_ENABLED=false 禁用")
+	}
 	llm := h.Providers.SelectModel(provider.ModelTypeText)
 	if llm == nil {
 		return fmt.Errorf("无可用 Text 模型")

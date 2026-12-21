@@ -310,6 +310,9 @@ func RawChatRecord2Resp(raw *models.ChatRecord) ChatRecordResp {
 		Content:    raw.Content,
 		TokenCount: raw.TokenCount,
 		ToolCalls:  raw.ToolCalls,
+		Source:     raw.Source,
+		SourceRef:  raw.SourceRef,
+		Metadata:   raw.Metadata,
 		CreatedAt:  raw.CreatedAt,
 	}
 }

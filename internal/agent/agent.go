@@ -30,9 +30,13 @@ import (
 	"JuanNiang-Neo/internal/core/acl"
 	"JuanNiang-Neo/internal/core/cache"
 	"JuanNiang-Neo/internal/core/dao"
+	memoryv2 "JuanNiang-Neo/internal/memory"
+	memorymodules "JuanNiang-Neo/internal/memory/modules"
+	"JuanNiang-Neo/internal/memory/ragindex"
 	"JuanNiang-Neo/internal/pluggin"
 
 	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/adk/middlewares/summarization"
 	einotool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
 	"github.com/google/uuid"
@@ -45,6 +49,7 @@ type HagoCenter struct {
 	Providers      *provider.ProviderGroup
 	MCP            *mcp.MCPGroup
 	Memory         *memory.MemoryGroup
+	MemoryV2       *memoryv2.Runtime
 	Prompt         *prompt.PromptManager
 	Session        *session.SessionManager
 	Tools          *tool.ToolRegistry
@@ -106,8 +111,9 @@ type HagoCenter struct {
 	knowledgeRagSetMu sync.RWMutex
 	knowledgeRagSet   map[uuid.UUID]string // 知识 v5 tag → itemID
 	memoryRagSetMu    sync.RWMutex
-	memoryRagSet      map[uuid.UUID]string // 记忆 v5 tag → itemID
-	memoryRagSetAt    time.Time
+	// memoryRagSets 按 ChatArea 缓存记忆 tag 所有权。禁止构建全库候选集，
+	// 否则向量召回会在反查前把其他群/私聊的记忆视作合法候选。
+	memoryRagSets map[string]memoryRagSetCache
 
 	// EinoAgent 是 Eino ADK 的 ChatModelAgent，替代手写的 ReAct 循环。
 	EinoAgent *adk.ChatModelAgent
@@ -123,6 +129,9 @@ type HagoCenter struct {
 	replySyncMu      sync.Mutex // 串行化全局 LLM 默认超时的 DB 读取与发布
 	replySettings    ReplySettings
 	replySettingsExp time.Time
+
+	// memoryRollout 在 Init 时从环境变量一次性加载，运行中保持稳定。
+	memoryRollout memoryRolloutConfig
 }
 
 // Config HagoCenter 初始化配置。
@@ -155,6 +164,7 @@ func NewHagoCenter() *HagoCenter {
 		toolAdminOnly: make(map[string]bool),
 		knowledgeLRU:  newKnowledgeLRU(50),
 		msgDedup:      newMemoryDedup(dedupWindow), // 占位，Init 时按 Cache 可用性覆盖为 redisDedup
+		memoryRollout: defaultMemoryRolloutConfig(),
 	}
 }
 
@@ -173,6 +183,13 @@ func (h *HagoCenter) Init(ctx context.Context, cfg Config) error {
 	h.MCP = cfg.MCPGroup
 	h.Cache = cfg.Cache
 	h.Stats = cfg.Stats
+	h.memoryRollout = loadMemoryRolloutConfig()
+	log.Info("Memory 灰度配置已加载",
+		"v2_enabled", h.memoryRollout.enabled,
+		"v2_shadow", h.memoryRollout.shadow,
+		"v2_percent", h.memoryRollout.percent,
+		"v2_allowlist", len(h.memoryRollout.allowlist),
+		"v1_write_enabled", h.memoryRollout.v1WriteEnabled)
 
 	// 去重器升级：Cache 可用时切换为 Redis 实现（持久化 + 多实例共享 + 原子无锁），
 	// 不可用时保留 NewHagoCenter 里默认的 memoryDedup（降级）。
@@ -200,7 +217,7 @@ func (h *HagoCenter) Init(ctx context.Context, cfg Config) error {
 	h.Session = session.NewSessionManager(cfg.DAO.Session, cfg.DAO.ChatRecord, cfg.DAO.TokenUsageDaily, cfg.Cache)
 
 	// Memory 组: 短期记忆 (Redis) + 长期记忆 (Postgres + 内存 HotArea)
-	stConf := shortterm.Config{WindowSize: 100, AutoCompact: true}
+	stConf := shortterm.Config{WindowSize: 100, AutoCompact: h.memoryRollout.v1WriteEnabled}
 	// 长期记忆对话召回：默认语义召回（pg_trgm 倒排 + similarity 排序）;
 	// 环境变量 LTM_RECALL_MODE=recent 可回退为旧"最近 N 条"行为（灰度/故障逃生）。
 	ltConf := longterm.Config{HotAreaSize: 10, RecallMode: longterm.RecallModeSemantic}
@@ -293,6 +310,25 @@ func (h *HagoCenter) Init(ctx context.Context, cfg Config) error {
 	}
 	if err := h.loadSkills(ctx); err != nil {
 		return err
+	}
+
+	if h.memoryRollout.enabled {
+		formation := func(ctx context.Context, areaID, existing string, messages []memorymodules.WorkingMessage) ([]memorymodules.FormationProposal, string, error) {
+			return h.formMemoryV2(ctx, areaID, existing, messages)
+		}
+		indexer := ragindex.NewIndexer(func() *ragcaller.Client { return h.RAGClient.Load() })
+		memoryRT, err := memoryv2.CreateRuntime(
+			memoryv2.WithDB(cfg.DAO.DB),
+			memoryv2.WithCache(cfg.Cache),
+			memoryv2.WithFormation(formation),
+			memoryv2.WithIndexer(indexer),
+		)
+		if err != nil {
+			return fmt.Errorf("初始化 Memory V2: %w", err)
+		}
+		h.MemoryV2 = memoryRT
+	} else {
+		log.Warn("Memory V2 已由 MEMORY_V2_ENABLED=false 禁用，保留 V1 链路")
 	}
 
 	h.Concurrency = NewConcurrencyManager(8)
@@ -393,6 +429,28 @@ func (h *HagoCenter) buildEinoAgent(ctx context.Context) error {
 		return fmt.Errorf("无可用 Text 模型，无法构建 Eino Agent")
 	}
 	modelAdapter := provider.NewEinoModelAdapter(llm)
+	contextWindow, maxOutput := 32000, 4096
+	if capability, ok := provider.GetModelCapability(llm.Model()); ok {
+		if capability.ContextWindow > 0 {
+			contextWindow = capability.ContextWindow
+		}
+		if capability.MaxOutput > 0 {
+			maxOutput = capability.MaxOutput
+		}
+	}
+	inputBudget := contextWindow - maxOutput
+	if inputBudget < 8000 {
+		inputBudget = 8000
+	}
+	summaryMiddleware, err := summarization.New(ctx, &summarization.Config{
+		Model:           modelAdapter,
+		Trigger:         &summarization.TriggerCondition{ContextTokens: int(float64(inputBudget) * 0.8)},
+		Finalize:        preserveCurrentTurnFinalize,
+		UserInstruction: "压缩较早的运行上下文，保留事实、决定、未完成事项与工具结果。不要把摘要当成长久记忆。",
+	})
+	if err != nil {
+		return fmt.Errorf("创建 Eino summarization middleware 失败: %w", err)
+	}
 
 	// 2. 将内置工具 + MCP 工具转换为 Eino InvokableTool
 	einoInvTools := tool.BuildEinoTools(h.Tools, h.MCP, h.MCP)
@@ -416,6 +474,8 @@ func (h *HagoCenter) buildEinoAgent(ctx context.Context) error {
 		MaxIterations: 20,
 		Handlers: []adk.ChatModelAgentMiddleware{
 			&JuanNiangMiddleware{h: h},
+			&MemoryContextMiddleware{h: h},
+			summaryMiddleware,
 		},
 	})
 	if err != nil {
@@ -507,6 +567,9 @@ func (h *HagoCenter) isToolAdminOnly(name string) bool {
 
 // Stop 停止 Agent 系统。
 func (h *HagoCenter) Stop() {
+	if h.MemoryV2 != nil {
+		_ = h.MemoryV2.ReleaseRuntime()
+	}
 	// 冲刷统计事件缓冲（Loki+Promtail 通道，独立于主日志）
 	if h.Stats != nil {
 		h.Stats.Close()

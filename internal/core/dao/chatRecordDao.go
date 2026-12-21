@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type ChatRecordDAO struct{ db *gorm.DB }
@@ -13,6 +14,18 @@ func NewChatRecordDAO(db *gorm.DB) *ChatRecordDAO { return &ChatRecordDAO{db: db
 
 func (d *ChatRecordDAO) Create(ctx context.Context, r *models.ChatRecord) error {
 	return d.db.WithContext(ctx).Create(r).Error
+}
+
+// CreateIfSourceAbsent 以 ChatArea/source/source_ref/role 做幂等写入。
+// sourceRef 为空时退化为普通 Create，避免无外部 ID 的普通回复互相冲突。
+func (d *ChatRecordDAO) CreateIfSourceAbsent(ctx context.Context, r *models.ChatRecord) (bool, error) {
+	if r.SourceRef == "" {
+		return true, d.Create(ctx, r)
+	}
+	result := d.db.WithContext(ctx).
+		Clauses(clause.OnConflict{DoNothing: true}).
+		Create(r)
+	return result.RowsAffected > 0, result.Error
 }
 
 func (d *ChatRecordDAO) BatchCreate(ctx context.Context, records []models.ChatRecord) error {

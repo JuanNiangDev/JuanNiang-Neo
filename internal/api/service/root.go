@@ -27,6 +27,7 @@ import (
 	"JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/imgstore"
 	"JuanNiang-Neo/internal/logging"
+	memoryv2 "JuanNiang-Neo/internal/memory"
 	"JuanNiang-Neo/internal/pluggin"
 )
 
@@ -38,6 +39,7 @@ type Service struct {
 	ProviderGroup  *provider.ProviderGroup
 	MCPGroup       *mcp.MCPGroup
 	MemoryGroup    *memory.MemoryGroup
+	MemoryV2       *memoryv2.Runtime
 	SessionMgr     *session.SessionManager
 	ToolRegistry   *tool.ToolRegistry
 	SkillEngine    *skill.SkillEngine

@@ -204,6 +204,23 @@ func (m *Manager) flushBatch(ctx context.Context) {
 	if cfg := m.getCfg(ctx); cfg != nil && contextCount(cfg.LLMContextCount) > 0 {
 		groupCtx = m.fetchGroupContexts(ctx, items, contextCount(cfg.LLMContextCount))
 	}
+	if m.memoryContext != nil {
+		if groupCtx == nil {
+			groupCtx = make(map[int64]string)
+		}
+		queries := make(map[int64][]string)
+		for _, item := range items {
+			queries[item.groupID] = append(queries[item.groupID], item.rawText)
+		}
+		for gid, parts := range queries {
+			if mem := m.memoryContext(ctx, gid, strings.Join(parts, "\n")); mem != "" {
+				if groupCtx[gid] != "" {
+					groupCtx[gid] += "\n"
+				}
+				groupCtx[gid] += "[管理员确认的群文化/黑话与近期公开插件输出]\n" + mem
+			}
+		}
+	}
 	userPrompt := m.batchUserPrompt(items, groupCtx)
 	req := provider.ChatRequest{
 		Messages: []provider.ChatMessage{

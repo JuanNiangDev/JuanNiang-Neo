@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"JuanNiang-Neo/internal/adapter"
+	"JuanNiang-Neo/internal/memory/modules"
 
 	"github.com/cloudwego/eino/adk"
 	einotool "github.com/cloudwego/eino/components/tool"
@@ -92,11 +94,46 @@ type MsgSessionCtx struct {
 	StripMarkdown      bool   // 去除 Markdown 格式
 	DisableSplit       bool   // 禁用分段回复
 	LoopID             string // 当前消息对应的 Agent 循环 ID（LoopTracker 用）
+	ChatAreaID         string // Memory V2 namespace 所属 ChatArea
+	MemoryQuery        string // 当前批次归一化查询
 
 	// PermDenied 工具权限被拒原因（非空=本轮已有 admin_only 工具被拒绝）。
 	// 设置后：后续所有工具调用被短路，且最终回复固定为权限说明，
 	// 防止 LLM 无视拒绝结果编造"已执行"。
 	PermDenied string
+}
+
+// MemoryContextMiddleware 在 JuanNiangMiddleware 完成基础指令和工具权限装配后，
+// 统一注入当前 ChatArea 记忆；召回故障只降级，不阻断主 Agent。
+type MemoryContextMiddleware struct {
+	*adk.BaseChatModelAgentMiddleware
+	h *HagoCenter
+}
+
+func (m *MemoryContextMiddleware) BeforeAgent(ctx context.Context, runCtx *adk.ChatModelAgentContext) (context.Context, *adk.ChatModelAgentContext, error) {
+	sc := GetMsgSessionCtx(ctx)
+	if m == nil || m.h == nil || m.h.MemoryV2 == nil || sc == nil || sc.ChatAreaID == "" || !m.h.memoryV2Active(sc.ChatAreaID) {
+		return ctx, runCtx, nil
+	}
+	bundle, err := m.h.MemoryV2.Service.Recall(ctx, modules.RecallRequest{
+		ChatAreaID: sc.ChatAreaID, CurrentUserID: msgUserID(ctx), Query: sc.MemoryQuery,
+		Consumer: modules.ConsumerAgent, TokenBudget: 1400, Timeout: 1500 * time.Millisecond,
+	})
+	if err == nil {
+		if memoryContext := recallBundleText(bundle); memoryContext != "" {
+			runCtx.Instruction += "\n\n" + memoryContext
+		}
+	}
+	return ctx, runCtx, nil
+}
+
+func (m *MemoryContextMiddleware) AfterAgent(ctx context.Context, _ *adk.ChatModelAgentState) (context.Context, error) {
+	if sc := GetMsgSessionCtx(ctx); m != nil && m.h != nil && m.h.MemoryV2 != nil && sc != nil && sc.ChatAreaID != "" && m.h.memoryV2Observe(sc.ChatAreaID) {
+		queueCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = m.h.MemoryV2.Service.QueueFormation(queueCtx, sc.ChatAreaID)
+	}
+	return ctx, nil
 }
 
 type msgSessionKey struct{}

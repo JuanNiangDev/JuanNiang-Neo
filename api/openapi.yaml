@@ -81,6 +81,8 @@ tags:
     description: MCP 服务器
   - name: Memory
     description: 记忆配置
+  - name: Memory V2
+    description: Agent Memory V2 条目、策略、人格、插件记忆、遗忘与索引 outbox
   - name: Prompt
     description: Prompt 模板
   - name: Session
@@ -472,6 +474,7 @@ paths:
   # ============================================================
   /memory/{chatAreaID}/short-term:
     get:
+      deprecated: true
       tags: [Memory]
       summary: 获取短期记忆配置
       description: 获取指定 ChatArea 的短期记忆配置，不存在则自动创建（默认 `window_size=20, auto_compact=false`）。
@@ -490,6 +493,7 @@ paths:
                       data:
                         $ref: '#/components/schemas/ShortTermMemoryResp'
     put:
+      deprecated: true
       tags: [Memory]
       summary: 更新短期记忆配置
       description: 更新短期记忆配置，同步到运行时 MemoryGroup。
@@ -516,6 +520,7 @@ paths:
 
   /memory/{chatAreaID}/long-term:
     get:
+      deprecated: true
       tags: [Memory]
       summary: 获取长期记忆配置
       description: 获取长期记忆配置，不存在则自动创建（默认 `hot_area_size=10, hot_memory_ttl=86400`）。
@@ -534,6 +539,7 @@ paths:
                       data:
                         $ref: '#/components/schemas/LongTermMemoryResp'
     put:
+      deprecated: true
       tags: [Memory]
       summary: 更新长期记忆配置
       description: 更新长期记忆配置，同步到运行时 MemoryGroup。
@@ -557,6 +563,241 @@ paths:
                     properties:
                       data:
                         $ref: '#/components/schemas/LongTermMemoryResp'
+
+  /memory/sync-rag:
+    post:
+      deprecated: true
+      tags: [Memory]
+      summary: 同步旧版长期记忆到 RAG
+      description: 已弃用；Memory V2 通过可靠 outbox 自动同步索引。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinalResponse'
+
+  /memory/sync-rag/stream:
+    get:
+      deprecated: true
+      tags: [Memory]
+      summary: 订阅旧版长期记忆 RAG 同步进度
+      description: 已弃用；迁移期间保留一个版本。
+      responses:
+        '200':
+          description: Server-Sent Events 进度流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+
+  /memory-v2/items:
+    get:
+      tags: [Memory V2]
+      summary: 查询 Memory V2 条目
+      parameters:
+        - {name: chat_area_id, in: query, schema: {type: string}}
+        - {name: ppid, in: query, schema: {type: string}}
+        - {name: execution_id, in: query, schema: {type: string}}
+        - {name: kind, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, default: 100}}
+        - {name: offset, in: query, schema: {type: integer, default: 0}}
+      responses:
+        '200':
+          description: "`{total, list}`，条目含 scope、kind、版本、置信度、插件/执行来源和有效期"
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+    post:
+      tags: [Memory V2]
+      summary: 管理员手工新增 ChatArea 记忆
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MemoryV2Item'}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/status:
+    get:
+      tags: [Memory V2]
+      summary: 查询 V1 迁移与 V2 后台队列收敛状态
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/items/{id}/sources:
+    get:
+      tags: [Memory V2]
+      summary: 查询记忆来源
+      parameters: [{$ref: '#/components/parameters/PathID'}]
+      responses:
+        '200':
+          description: ChatRecord、OneBot message、插件 execution、来源时间与内容哈希
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/items/{id}:
+    delete:
+      tags: [Memory V2]
+      summary: 禁用记忆并排队删除 RAG 索引
+      parameters: [{$ref: '#/components/parameters/PathID'}]
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/policies/{chatAreaID}:
+    get:
+      tags: [Memory V2]
+      summary: 获取全局或 ChatArea Memory Policy
+      description: "`chatAreaID=_global` 读取全局默认；ChatArea 无覆盖时回退全局策略。"
+      parameters: [{$ref: '#/components/parameters/PathChatAreaID'}]
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+    put:
+      tags: [Memory V2]
+      summary: 保存全局或 ChatArea Memory Policy
+      parameters: [{$ref: '#/components/parameters/PathChatAreaID'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MemoryV2Policy'}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/persona:
+    get:
+      tags: [Memory V2]
+      summary: 列出核心人格与 learned-style 候选
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+    post:
+      tags: [Memory V2]
+      summary: 新增或更新人格条目
+      description: 仅管理员可操作；layer 只能是 core 或 learned_style，status 控制激活/禁用。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MemoryV2PersonaItem'}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/plugin-items:
+    get:
+      tags: [Memory V2]
+      summary: 查询插件记忆
+      description: 与 items 查询相同，支持 ppid、execution_id、kind、status 和 ChatArea 过滤。
+      parameters:
+        - {name: chat_area_id, in: query, schema: {type: string}}
+        - {name: ppid, in: query, schema: {type: string}}
+        - {name: execution_id, in: query, schema: {type: string}}
+        - {name: kind, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/plugin-executions:
+    get:
+      tags: [Memory V2]
+      summary: 查询插件执行审计记录
+      parameters:
+        - {name: chat_area_id, in: query, schema: {type: string}}
+        - {name: ppid, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, default: 100}}
+        - {name: offset, in: query, schema: {type: integer, default: 0}}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/plugin-policies:
+    get:
+      tags: [Memory V2]
+      summary: 列出单插件记忆策略覆盖
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/plugin-policies/{ppid}:
+    put:
+      tags: [Memory V2]
+      summary: 保存单插件记忆策略覆盖
+      description: none 或 explicit 只能进一步收紧插件 manifest 和 ChatArea 策略。
+      parameters:
+        - name: ppid
+          in: path
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MemoryV2PluginPolicy'}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/chat-areas/{chatAreaID}/forget:
+    post:
+      tags: [Memory V2]
+      summary: 遗忘整个 ChatArea
+      description: 清除 Redis 工作窗口，禁用 Postgres 条目并通过 outbox 删除该 namespace 索引。
+      parameters: [{$ref: '#/components/parameters/PathChatAreaID'}]
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/chat-areas/{chatAreaID}/rebuild-namespace:
+    post:
+      tags: [Memory V2]
+      summary: 从 Postgres 重建 ChatArea RAG namespace
+      parameters: [{$ref: '#/components/parameters/PathChatAreaID'}]
+      responses:
+        '200':
+          description: 已排队
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/outbox:
+    get:
+      tags: [Memory V2]
+      summary: 查询索引 outbox
+      parameters:
+        - {name: status, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, default: 100}}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/outbox/{id}/retry:
+    post:
+      tags: [Memory V2]
+      summary: 立即重新排队一条非运行中的 outbox 任务
+      parameters: [{$ref: '#/components/parameters/PathID'}]
+      responses:
+        '200':
+          description: 已重新排队
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
 
   # ============================================================
   # Prompt
@@ -2939,6 +3180,58 @@ components:
         - $ref: '#/components/schemas/AddMCPServerReq'
 
     # ---------- Memory ----------
+    MemoryV2Item:
+      type: object
+      required: [scope, chat_area_id, kind, content]
+      properties:
+        id: {type: string, format: uuid}
+        scope: {type: string, enum: [chat_area]}
+        chat_area_id: {type: string, format: uuid}
+        subject_user_id: {type: integer, format: int64}
+        kind: {type: string, enum: [fact, episode, state, group_culture, legacy_summary]}
+        fact_key: {type: string}
+        content: {type: string, maxLength: 500}
+        status: {type: string, enum: [candidate, active, superseded, disabled, expired]}
+        confidence: {type: number, minimum: 0, maximum: 1}
+        importance: {type: number, minimum: 0, maximum: 1}
+        version: {type: integer, minimum: 1}
+        plugin_ppid: {type: string}
+        plugin_execution_id: {type: string, format: uuid}
+        expires_at: {type: string, format: date-time}
+        metadata: {type: object, additionalProperties: true}
+
+    MemoryV2Policy:
+      type: object
+      required: [working_ttl_seconds, working_window, formation_threshold, idle_formation_seconds, plugin_output, plugin_long_term, enabled]
+      properties:
+        working_ttl_seconds: {type: integer, minimum: 1, maximum: 2592000}
+        working_window: {type: integer, minimum: 1, maximum: 1000}
+        formation_threshold: {type: integer, minimum: 1}
+        idle_formation_seconds: {type: integer, minimum: 0}
+        plugin_output: {type: string, enum: [working, none]}
+        plugin_long_term: {type: string, enum: [explicit, extract]}
+        enabled: {type: boolean}
+
+    MemoryV2PersonaItem:
+      type: object
+      required: [layer, content]
+      properties:
+        id: {type: string, format: uuid}
+        layer: {type: string, enum: [core, learned_style]}
+        content: {type: string}
+        status: {type: string, enum: [candidate, active, disabled]}
+        confidence: {type: number, minimum: 0, maximum: 1}
+        source: {type: string}
+
+    MemoryV2PluginPolicy:
+      type: object
+      required: [output, long_term]
+      properties:
+        id: {type: string, format: uuid}
+        plugin_ppid: {type: string, readOnly: true}
+        output: {type: string, enum: [working, none]}
+        long_term: {type: string, enum: [explicit, extract]}
+
     ShortTermMemoryResp:
       type: object
       properties:

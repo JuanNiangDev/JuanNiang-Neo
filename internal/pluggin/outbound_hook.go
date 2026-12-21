@@ -1,6 +1,7 @@
 package pluggin
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -23,6 +24,9 @@ type OutboundEvent struct {
 	Time         int64
 	Msg          any
 	Nodes        []adapter.ForwardNode
+	Execution    PluginExecutionContext
+	Memory       string
+	AllowExtract bool
 }
 
 // emitOutboundAsync 异步将插件出站消息派发给订阅 on_outbound_message 的其它插件。
@@ -34,7 +38,18 @@ func (pe *PluginEngine) emitOutboundAsync(ev OutboundEvent) {
 	if ev.Time == 0 {
 		ev.Time = time.Now().Unix()
 	}
-	go pe.dispatchOutboundMessage(ev)
+	go func() {
+		if pe.memorySink != nil && ev.Memory != PluginMemoryNone {
+			if content := safePluginOutputSummary(ev); content != "" {
+				_ = pe.memorySink.RecordOutput(context.Background(), PluginOutput{
+					Execution: ev.Execution, MessageType: ev.MessageType, TargetID: ev.TargetID,
+					MessageID: ev.MessageID, SendKind: ev.SendKind, Content: content,
+					Memory: ev.Memory, AllowExtract: ev.AllowExtract,
+				})
+			}
+		}
+		pe.dispatchOutboundMessage(ev)
+	}()
 }
 
 func outboundCurrentEvent(ev OutboundEvent) EventData {
@@ -69,8 +84,11 @@ func (pe *PluginEngine) dispatchOutboundMessage(ev OutboundEvent) {
 			p.stateMu.Unlock()
 			continue
 		}
-		prevEv := p.currentEv
+		prevEv, prevExecution := p.currentEv, p.currentExecution
 		p.currentEv = outboundCurrentEvent(ev)
+		p.currentExecution = PluginExecutionContext{}
+		execution := pe.beginExecutionWithParent(p, p.currentEv, "on_outbound_message", ev.Execution.ID)
+		p.currentExecution = execution
 		table := outboundEventToLua(p.State, ev)
 		p.State.Push(fn)
 		p.State.Push(table)
@@ -81,8 +99,9 @@ func (pe *PluginEngine) dispatchOutboundMessage(ev OutboundEvent) {
 		} else {
 			metrics.PluginHookDuration.WithLabelValues(filepath.Base(p.Dir), "on_outbound_message").Observe(time.Since(start).Seconds())
 		}
-		p.currentEv = prevEv
+		p.currentEv, p.currentExecution = prevEv, prevExecution
 		p.stateMu.Unlock()
+		pe.finishExecution(execution, "completed")
 	}
 }
 

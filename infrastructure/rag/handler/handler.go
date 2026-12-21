@@ -110,6 +110,11 @@ func (c *Client) Info(ctx context.Context) (*InfoResponse, error) {
 // Upsert 入库（幂等：已存在则覆写）。长文服务端自动分块。scoop 为分库名
 // （ragtag.ScoopKnowledge 等）；同一 tag 只允许归属一个 scoop（跨库返回 409）。
 func (c *Client) Upsert(ctx context.Context, scoop string, tag uuid.UUID, text string) (resp *UpsertResponse, err error) {
+	return c.UpsertNamespace(ctx, scoop, "", tag, text)
+}
+
+// UpsertNamespace 在 scoop 内的可选 namespace 中写入 tag；空 namespace 兼容旧 default。
+func (c *Client) UpsertNamespace(ctx context.Context, scoop, namespace string, tag uuid.UUID, text string) (resp *UpsertResponse, err error) {
 	// 链路追踪：RAG 写入 span（scoop 分库维度）
 	_, span := otelx.Span(ctx, "rag.upsert",
 		attribute.String("scoop", scoop),
@@ -122,7 +127,11 @@ func (c *Client) Upsert(ctx context.Context, scoop string, tag uuid.UUID, text s
 		}
 		span.End()
 	}()
-	httpResp, err := c.doJSON(ctx, http.MethodPut, "/scoops/"+scoop+"/tags/"+tag.String(), map[string]any{"text": text})
+	path := "/scoops/" + scoop + "/tags/" + tag.String()
+	if namespace != "" {
+		path += "?namespace=" + url.QueryEscape(namespace)
+	}
+	httpResp, err := c.doJSON(ctx, http.MethodPut, path, map[string]any{"text": text})
 	if err != nil {
 		return nil, err
 	}
@@ -136,6 +145,11 @@ func (c *Client) Upsert(ctx context.Context, scoop string, tag uuid.UUID, text s
 // BatchUpsert 批量入库：一次嵌入 + 一次发布（RAG-Service 按批摊销 COW 成本）。
 // 返回逐条结果（含单条失败）。全部条目必须隶属同一 scoop。
 func (c *Client) BatchUpsert(ctx context.Context, scoop string, items []BatchItem) (result *BatchResponse, err error) {
+	return c.BatchUpsertNamespace(ctx, scoop, "", items)
+}
+
+// BatchUpsertNamespace 在指定 namespace 批量写入；空值使用 default。
+func (c *Client) BatchUpsertNamespace(ctx context.Context, scoop, namespace string, items []BatchItem) (result *BatchResponse, err error) {
 	// 链路追踪：RAG 批量写入 span
 	_, span := otelx.Span(ctx, "rag.batch",
 		attribute.String("scoop", scoop),
@@ -151,7 +165,11 @@ func (c *Client) BatchUpsert(ctx context.Context, scoop string, items []BatchIte
 	if len(items) == 0 {
 		return &BatchResponse{Results: []BatchItemResponse{}}, nil
 	}
-	resp, err := c.doJSON(ctx, http.MethodPost, "/scoops/"+scoop+"/tags/batch", map[string]any{"items": items})
+	path := "/scoops/" + scoop + "/tags/batch"
+	if namespace != "" {
+		path += "?namespace=" + url.QueryEscape(namespace)
+	}
+	resp, err := c.doJSON(ctx, http.MethodPost, path, map[string]any{"items": items})
 	if err != nil {
 		return nil, err
 	}
@@ -163,6 +181,11 @@ func (c *Client) BatchUpsert(ctx context.Context, scoop string, items []BatchIte
 
 // Delete 删除 tag 及其全部块（只能删除属于该 scoop 的 tag）。
 func (c *Client) Delete(ctx context.Context, scoop string, tag uuid.UUID) (err error) {
+	return c.DeleteNamespace(ctx, scoop, "", tag)
+}
+
+// DeleteNamespace 从指定 namespace 删除 tag；空值使用 default。
+func (c *Client) DeleteNamespace(ctx context.Context, scoop, namespace string, tag uuid.UUID) (err error) {
 	// 链路追踪：RAG 删除 span
 	_, span := otelx.Span(ctx, "rag.delete",
 		attribute.String("scoop", scoop),
@@ -175,7 +198,11 @@ func (c *Client) Delete(ctx context.Context, scoop string, tag uuid.UUID) (err e
 		}
 		span.End()
 	}()
-	resp, err := c.do(ctx, http.MethodDelete, "/scoops/"+scoop+"/tags/"+tag.String(), nil)
+	path := "/scoops/" + scoop + "/tags/" + tag.String()
+	if namespace != "" {
+		path += "?namespace=" + url.QueryEscape(namespace)
+	}
+	resp, err := c.do(ctx, http.MethodDelete, path, nil)
 	if err != nil {
 		return err
 	}
@@ -192,6 +219,11 @@ func (c *Client) Delete(ctx context.Context, scoop string, tag uuid.UUID) (err e
 // Search 语义检索（限定在单个 scoop 内）：返回命中 tag + 分数（0~1），按分数降序。
 // k 默认 10（上限 100）；minScore 可选（缺省不过滤）。
 func (c *Client) Search(ctx context.Context, scoop, query string, k int, minScore *float64) (hits []SearchHit, err error) {
+	return c.SearchNamespace(ctx, scoop, "", query, k, minScore)
+}
+
+// SearchNamespace 只检索指定 namespace；空值使用 default。
+func (c *Client) SearchNamespace(ctx context.Context, scoop, namespace, query string, k int, minScore *float64) (hits []SearchHit, err error) {
 	// 链路追踪：RAG 检索 span（scoop 分库维度；query 截断防敏感/超长）
 	_, span := otelx.Span(ctx, "rag.search",
 		attribute.String("scoop", scoop),
@@ -216,6 +248,9 @@ func (c *Client) Search(ctx context.Context, scoop, query string, k int, minScor
 	q := url.Values{}
 	q.Set("q", query)
 	q.Set("k", fmt.Sprintf("%d", k))
+	if namespace != "" {
+		q.Set("namespace", namespace)
+	}
 	if minScore != nil {
 		q.Set("min_score", fmt.Sprintf("%f", *minScore))
 	}
