@@ -41,7 +41,7 @@
             <v-skeleton-loader v-if="loading" type="text@3" />
             <v-form v-else>
               <v-text-field v-model.number="shortTerm.window_size" label="窗口大小" type="number" class="mb-3" />
-              <v-switch v-model="shortTerm.auto_compact" label="自动压缩" color="primary" class="mb-3" />
+              <v-switch v-model="shortTerm.auto_compact" label="V1 自动压缩" hint="仅适用于尚未启用 Memory V2 的会话" persistent-hint color="primary" class="mb-3" />
               <v-btn color="primary" variant="tonal" block @click="saveShort" :loading="savingShort">保存短期记忆配置</v-btn>
             </v-form>
           </v-card-text>

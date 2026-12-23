@@ -19,13 +19,14 @@ const (
 type MemoryKind string
 
 const (
-	KindFact          MemoryKind = "fact"
-	KindProfile       MemoryKind = "profile"
-	KindEpisode       MemoryKind = "episode"
-	KindRelationship  MemoryKind = "relationship"
-	KindState         MemoryKind = "state"
-	KindGroupCulture  MemoryKind = "group_culture"
-	KindLegacySummary MemoryKind = "legacy_summary"
+	KindFact             MemoryKind = "fact"
+	KindProfile          MemoryKind = "profile"
+	KindEpisode          MemoryKind = "episode"
+	KindRelationship     MemoryKind = "relationship"
+	KindState            MemoryKind = "state"
+	KindGroupCulture     MemoryKind = "group_culture"
+	KindLegacySummary    MemoryKind = "legacy_summary"
+	KindResponseStrategy MemoryKind = "response_strategy"
 )
 
 type MemoryLayer string
@@ -139,11 +140,12 @@ func (MemorySource) TableName() string { return "memory_sources" }
 
 // MemoryWorkingState 保存 ChatArea 工作摘要及其覆盖游标。
 type MemoryWorkingState struct {
-	ID                  string `gorm:"primaryKey;type:uuid"`
-	ChatAreaID          string `gorm:"not null;uniqueIndex"`
-	Summary             string `gorm:"type:text"`
-	CoveredChatRecordID int64  `gorm:"not null;default:0"`
-	MessageCount        int    `gorm:"not null;default:0"`
+	ID                  string   `gorm:"primaryKey;type:uuid"`
+	ChatAreaID          string   `gorm:"not null;uniqueIndex"`
+	Summary             string   `gorm:"type:text"`
+	CoveredChatRecordID int64    `gorm:"not null;default:0"`
+	CoveredObservations []string `gorm:"type:jsonb;serializer:json" json:"-"`
+	MessageCount        int      `gorm:"not null;default:0"`
 	UpdatedAt           time.Time
 }
 
@@ -272,15 +274,17 @@ func (PluginExecution) TableName() string { return "plugin_executions" }
 
 // WorkingMessage 是 Redis 中可丢失的按 ChatArea 工作窗口消息。
 type WorkingMessage struct {
-	Role      string    `json:"role"`
-	Content   string    `json:"content"`
-	Source    string    `json:"source"`
-	SourceRef string    `json:"source_ref,omitempty"`
-	Name      string    `json:"name,omitempty"`
-	UserID    int64     `json:"user_id,omitempty"`
-	MessageID string    `json:"message_id,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	Metadata  JSONMap   `json:"metadata,omitempty"`
+	ObservationID    string    `json:"observation_id,omitempty"`
+	ResponseFeedback bool      `json:"response_feedback,omitempty"`
+	Role             string    `json:"role"`
+	Content          string    `json:"content"`
+	Source           string    `json:"source"`
+	SourceRef        string    `json:"source_ref,omitempty"`
+	Name             string    `json:"name,omitempty"`
+	UserID           int64     `json:"user_id,omitempty"`
+	MessageID        string    `json:"message_id,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+	Metadata         JSONMap   `json:"metadata,omitempty"`
 }
 
 // ObserveTurnRequest 描述已持久化消息或群聊短期旁听。
@@ -331,10 +335,11 @@ type RecallEntry struct {
 }
 
 type RecallBundle struct {
-	Persona []RecallEntry
-	Items   []RecallEntry
-	Working []WorkingMessage
-	Tokens  int
+	Persona            []RecallEntry
+	ResponseStrategies []RecallEntry
+	Items              []RecallEntry
+	Working            []WorkingMessage
+	Tokens             int
 }
 
 // MigrationStatus 汇总 V1 导入结果与 V2 后台队列状态，供管理面判断迁移
@@ -358,6 +363,7 @@ type FormationProposal struct {
 	FactKey       string      `json:"fact_key"`
 	Content       string      `json:"content"`
 	SourceRefs    []string    `json:"source_refs,omitempty"`
+	FeedbackQuote string      `json:"feedback_quote,omitempty"`
 	SubjectUserID *int64      `json:"subject_user_id,omitempty"`
 	Confidence    float64     `json:"confidence"`
 	Importance    float64     `json:"importance"`

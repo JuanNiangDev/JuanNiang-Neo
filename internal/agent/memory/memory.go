@@ -111,15 +111,15 @@ func (m *MemoryGroup) GetShortTermMessages(ctx context.Context, areaID string) (
 
 // AddShortTermMessage 向指定 ChatArea 的短期记忆追加一条消息。
 // Per-ChatArea 配置解析后按该 area 的窗口维护滑动窗口；
-// 如果该 area 开启了 AutoCompact 且窗口已满，异步触发 Compact。
-func (m *MemoryGroup) AddShortTermMessage(ctx context.Context, areaID string, msg shortterm.ChatMessage) error {
+// 仅仍使用 V1 的会话可以自动压缩旧窗口。
+func (m *MemoryGroup) AddShortTermMessage(ctx context.Context, areaID string, msg shortterm.ChatMessage, allowCompact bool) error {
 	conf := m.shortTermConfigFor(ctx, areaID)
 	if err := m.ShortTerm.AddWithWindow(ctx, areaID, msg, conf.WindowSize); err != nil {
 		return err
 	}
 
 	// AutoCompact: 窗口已满时异步触发 Compact（不阻塞消息处理）
-	if conf.AutoCompact {
+	if allowCompact && conf.AutoCompact {
 		llm := m.getLLMProvider()
 		if llm != nil {
 			msgs, err := m.ShortTerm.GetAll(ctx, areaID)

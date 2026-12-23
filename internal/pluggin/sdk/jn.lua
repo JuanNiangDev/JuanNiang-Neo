@@ -300,7 +300,7 @@ M.sandbox = sandbox
 ---@field list_runtime_providers fun(): table[], string?
 ---@field switch_provider fun(id: string): boolean, string?
 ---@field get_current_chat_area fun(): jn.ChatArea
----@field compact_memory fun(): string, string?
+---@field compact_memory fun(): string, string? 立即排队当前会话的 V2 压缩，返回受理结果
 M.agent = agent
 
 -- ====================================================================

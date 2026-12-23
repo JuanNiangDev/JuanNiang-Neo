@@ -3403,7 +3403,7 @@ func (pe *PluginEngine) injectAgent(L *lua.LState) {
 			return 1
 		},
 
-		// 短期记忆 Compact
+		// 将当前会话的 Memory V2 形成任务提前排队。
 		"compact_memory": func(L *lua.LState) int {
 			if agentOp == nil {
 				return pushResult(L, fmt.Errorf("agent operator 不可用"))
@@ -3413,11 +3413,13 @@ func (pe *PluginEngine) injectAgent(L *lua.LState) {
 			if areaID == "" {
 				return pushResult(L, fmt.Errorf("无法获取当前 Chat-Area ID"))
 			}
-			err := agentOp.CompactMemory(context.Background(), areaID)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			err := agentOp.CompactMemory(ctx, areaID)
 			if err != nil {
 				return pushResult(L, err)
 			}
-			L.Push(lua.LString("短期记忆已 Compact 并写入长期记忆"))
+			L.Push(lua.LString("已安排当前会话的 Memory V2 压缩"))
 			return 1
 		},
 	}

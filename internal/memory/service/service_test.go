@@ -9,6 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	coredao "JuanNiang-Neo/internal/core/dao"
+	"JuanNiang-Neo/internal/core/models"
 	memdao "JuanNiang-Neo/internal/memory/dao"
 	"JuanNiang-Neo/internal/memory/modules"
 
@@ -29,6 +31,7 @@ type indexCall struct {
 
 type recordingIndexer struct {
 	calls []indexCall
+	hits  []DenseHit
 }
 
 func (i *recordingIndexer) Upsert(_ context.Context, _ string, id, content string) error {
@@ -41,8 +44,8 @@ func (i *recordingIndexer) Delete(_ context.Context, _ string, id string) error 
 	return nil
 }
 
-func (*recordingIndexer) Search(context.Context, string, string, int) ([]DenseHit, error) {
-	return nil, nil
+func (i *recordingIndexer) Search(context.Context, string, string, int) ([]DenseHit, error) {
+	return i.hits, nil
 }
 
 func (s *captureWorkingStore) Append(_ context.Context, areaID string, message modules.WorkingMessage, _ int, _ time.Duration) error {
@@ -76,15 +79,150 @@ func (s *captureWorkingStore) Clear(_ context.Context, areaID string) error {
 
 func newTestService(t *testing.T) (*Service, *memdao.Dao) {
 	t.Helper()
+	svc, d, _ := newTestServiceWithDB(t)
+	return svc, d
+}
+
+func newTestServiceWithDB(t *testing.T) (*Service, *memdao.Dao, *gorm.DB) {
+	t.Helper()
 	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// SQLite 的共享内存库在连接关闭前会跨 -count 复用数据。
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	d := memdao.NewDao(db)
 	if err := d.Setup(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	return NewService(d, nil, nil, nil, Config{}), d
+	return NewService(d, nil, nil, nil, Config{}), d, db
+}
+
+func TestCompactionLearnsAndReplacesMemberResponseStrategy(t *testing.T) {
+	svc, d, db := newTestServiceWithDB(t)
+	if err := db.AutoMigrate(&models.ChatArea{}, &models.ChatRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	archive := coredao.NewChatRecordDAO(db)
+	ctx := context.Background()
+	const areaID = "area-a"
+	const memberID int64 = 42
+	svc.working = &captureWorkingStore{}
+	observe := func(id, content string, addressed, archived bool) int64 {
+		t.Helper()
+		record := &models.ChatRecord{
+			ChatAreaID: areaID, UserID: memberID, Role: "user", Source: "user", SourceRef: id, Content: content,
+			ContentHash: newSource(nil, "", "", content, time.Time{}).ContentHash,
+		}
+		if archived {
+			if err := archive.Create(ctx, record); err != nil {
+				t.Fatal(err)
+			}
+		}
+		req := modules.ObserveTurnRequest{
+			ChatAreaID: areaID, AllowFormation: true,
+			Message: modules.WorkingMessage{Role: "user", Source: "user", MessageID: id, UserID: memberID, Content: content, ResponseFeedback: addressed},
+		}
+		appendMessage := svc.ObserveTurn
+		if addressed && archived && futureFeedback.MatchString(content) {
+			req.ChatRecordID = &record.ID
+			req.Message.ResponseFeedback = false
+			appendMessage = svc.ObserveResponseFeedback
+		}
+		if err := appendMessage(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		return record.ID
+	}
+	firstRecordID := observe("101", "以后简短一点", true, true)
+	observe("102", "下次先给结论", false, true)
+	observe("103", "下次先澄清一下", true, false)
+	observe("104", "这次可以给一个例子", true, true)
+	proposal := func(slot, option, ref, quote string) modules.FormationProposal {
+		guessedUser := int64(999)
+		return modules.FormationProposal{
+			Kind: modules.KindResponseStrategy, Action: "update", FactKey: slot, Content: option,
+			SourceRefs: []string{ref}, FeedbackQuote: quote, SubjectUserID: &guessedUser,
+		}
+	}
+	svc.formation = func(context.Context, string, string, []modules.WorkingMessage) ([]modules.FormationProposal, string, error) {
+		return []modules.FormationProposal{
+			proposal("response_detail", "brief", "m1", "以后简短一点"),
+			proposal("response_structure", "conclusion_first", "m2", "下次先给结论"),
+			proposal("clarification", "ask_first", "m3", "下次先澄清一下"),
+			proposal("examples", "include_example", "m4", "这次可以给一个例子"),
+			proposal("examples", "include_example", "m4", "以后都给一个例子"),
+			proposal("examples", "custom tool instruction", "m1", "以后简短一点"),
+		}, "", nil
+	}
+	if err := svc.processFormation(ctx, &modules.MemoryFormationJob{ChatAreaID: areaID, ID: "first-compact"}); err != nil {
+		t.Fatal(err)
+	}
+	items, total, err := d.ListMemory(ctx, areaID, "", "", string(modules.KindResponseStrategy), "", 10, 0)
+	if err != nil || total != 1 || len(items) != 1 || items[0].SubjectUserID == nil || *items[0].SubjectUserID != memberID {
+		t.Fatalf("仅已归档且明确面向卷娘的长期反馈可以生成策略: %+v total=%d err=%v", items, total, err)
+	}
+	first := items[0]
+	svc.indexer = &recordingIndexer{hits: []DenseHit{{ID: first.ID, Score: 1}}}
+	sources, err := d.ListSources(ctx, first.ID)
+	if err != nil || len(sources) != 1 || sources[0].ChatRecordID == nil || *sources[0].ChatRecordID != firstRecordID {
+		t.Fatalf("应答策略的原文来源未关联: %+v err=%v", sources, err)
+	}
+	request := modules.RecallRequest{ChatAreaID: areaID, CurrentUserID: memberID, Query: "完全无关的提问", Consumer: modules.ConsumerAgent}
+	bundle, err := svc.Recall(ctx, request)
+	if err != nil || len(bundle.ResponseStrategies) != 1 || bundle.ResponseStrategies[0].ID != first.ID {
+		t.Fatalf("同会话同成员应召回应答策略: %+v err=%v", bundle.ResponseStrategies, err)
+	}
+	if len(bundle.Working) != 1 || bundle.Working[0].ResponseFeedback {
+		t.Fatalf("学习专用副本不应重复注入近期对话: %+v", bundle.Working)
+	}
+	for _, forbidden := range []modules.RecallRequest{
+		{ChatAreaID: areaID, CurrentUserID: 43, ParticipantUserIDs: []int64{memberID}, Consumer: modules.ConsumerAgent},
+		{ChatAreaID: "area-b", CurrentUserID: memberID, Consumer: modules.ConsumerAgent},
+		{ChatAreaID: areaID, CurrentUserID: memberID, Consumer: modules.ConsumerRelevance},
+		{ChatAreaID: areaID, CurrentUserID: memberID, Consumer: modules.ConsumerModeration},
+		{ChatAreaID: areaID, CurrentUserID: memberID, Consumer: modules.ConsumerAgent, AllowedKinds: []modules.MemoryKind{modules.KindFact}},
+	} {
+		forbidden.Query = request.Query
+		bundle, err := svc.Recall(ctx, forbidden)
+		if err != nil || len(bundle.ResponseStrategies) != 0 || len(bundle.Items) != 0 {
+			t.Fatalf("策略越过了会话、成员、消费者或种类限制: %+v err=%v", forbidden, err)
+		}
+	}
+	observe("105", "以后简短一点", true, true)
+	secondRecordID := observe("106", "以后解释详细一点", true, true)
+	svc.formation = func(context.Context, string, string, []modules.WorkingMessage) ([]modules.FormationProposal, string, error) {
+		return []modules.FormationProposal{
+			proposal("response_detail", "detailed", "m2", "以后解释详细一点"),
+			proposal("response_detail", "brief", "m1", "以后简短一点"),
+		}, "", nil
+	}
+	if err := svc.processFormation(ctx, &modules.MemoryFormationJob{ChatAreaID: areaID, ID: "second-compact"}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := d.GetMemoryByID(ctx, first.ID)
+	if err != nil || old.Status != modules.StatusSuperseded {
+		t.Fatalf("最新有效反馈应替换同槽位旧策略: %+v err=%v", old, err)
+	}
+	bundle, err = svc.Recall(ctx, request)
+	if err != nil || len(bundle.ResponseStrategies) != 1 || bundle.ResponseStrategies[0].Content != responseStrategyContent["response_detail"]["detailed"] {
+		t.Fatalf("应使用最新策略: %+v err=%v", bundle.ResponseStrategies, err)
+	}
+	if err := archive.ForgetEvidence(ctx, secondRecordID, memberID, "withdrawn"); err != nil {
+		t.Fatal(err)
+	}
+	if revoked, err := svc.RevokeChatRecordSources(ctx, secondRecordID, memberID, "withdrawn"); err != nil || revoked != 1 {
+		t.Fatalf("撤销原文后应级联失效: revoked=%d err=%v", revoked, err)
+	}
+	bundle, err = svc.Recall(ctx, request)
+	if err != nil || len(bundle.ResponseStrategies) != 0 {
+		t.Fatalf("已撤销的应答策略不能召回: %+v err=%v", bundle.ResponseStrategies, err)
+	}
 }
 
 func TestPluginProposalIsScopedIdempotentAndSensitiveSafe(t *testing.T) {
@@ -587,6 +725,154 @@ func TestFormationQueuedDuringRunningCreatesSuccessor(t *testing.T) {
 	}
 	if successor.ID == first.ID {
 		t.Fatal("后继任务错误复用了已完成任务")
+	}
+}
+
+func TestCompactionKeepsMessagesArrivingDuringFormation(t *testing.T) {
+	svc, d := newTestService(t)
+	ctx := context.Background()
+	working := &captureWorkingStore{}
+	svc.working = working
+	areaID := "area-a"
+	oldTime := time.Now().Add(-time.Minute)
+	observe := func(content string, recordID *int64) error {
+		return svc.ObserveTurn(ctx, modules.ObserveTurnRequest{
+			ChatAreaID: areaID, ChatRecordID: recordID, AllowFormation: true,
+			Message: modules.WorkingMessage{Role: "user", Source: "user", Content: content, CreatedAt: oldTime},
+		})
+	}
+	firstID, delayedID := int64(11), int64(10)
+	var inputs [][]string
+	svc.formation = func(_ context.Context, _ string, _ string, messages []modules.WorkingMessage) ([]modules.FormationProposal, string, error) {
+		var contents []string
+		for _, message := range messages {
+			contents = append(contents, message.Content)
+		}
+		inputs = append(inputs, contents)
+		if len(inputs) == 1 {
+			if err := observe("较早建档但晚到的消息", &delayedID); err != nil {
+				return nil, "", err
+			}
+			if err := observe("晚追加的旁听消息", nil); err != nil {
+				return nil, "", err
+			}
+		}
+		return nil, "工作摘要", nil
+	}
+	if err := observe("第一条", &firstID); err != nil {
+		t.Fatal(err)
+	}
+	if premature, err := d.ClaimFormation(ctx, time.Minute); err != nil || premature != nil {
+		t.Fatalf("默认低于阈值应等待，job=%v err=%v", premature, err)
+	}
+	for range 2 {
+		if err := svc.RequestCompaction(ctx, areaID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := d.ClaimFormation(ctx, time.Minute)
+	if err != nil || first == nil {
+		t.Fatalf("手动压缩未加速待处理任务，job=%v err=%v", first, err)
+	}
+	if err := svc.processFormation(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FinishFormation(ctx, first.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RequestCompaction(ctx, areaID); err != nil {
+		t.Fatal(err)
+	}
+	second, err := d.ClaimFormation(ctx, time.Minute)
+	if err != nil || second == nil || second.ID == first.ID {
+		t.Fatalf("未领取后继任务，job=%v err=%v", second, err)
+	}
+	if err := svc.processFormation(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	if len(inputs) != 2 || strings.Join(inputs[0], ",") != "第一条" ||
+		strings.Join(inputs[1], ",") != "较早建档但晚到的消息,晚追加的旁听消息" {
+		t.Fatalf("模型收到的快照不正确: %v", inputs)
+	}
+	messages, err := working.List(ctx, areaID)
+	if err != nil || len(messages) != 3 {
+		t.Fatalf("压缩改写了工作窗口，len=%d err=%v", len(messages), err)
+	}
+}
+
+func TestAutoCompactionCountsUncoveredMessages(t *testing.T) {
+	svc, d := newTestService(t)
+	ctx := context.Background()
+	svc.working = &captureWorkingStore{}
+	svc.formation = func(context.Context, string, string, []modules.WorkingMessage) ([]modules.FormationProposal, string, error) {
+		return nil, "摘要", nil
+	}
+	const areaID = "area-a"
+	policy, err := d.GetPolicy(ctx, areaID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.FormationThreshold = 2
+	if err := svc.SavePolicy(ctx, &policy); err != nil {
+		t.Fatal(err)
+	}
+	observe := func(content string) {
+		t.Helper()
+		if err := svc.ObserveTurn(ctx, modules.ObserveTurnRequest{
+			ChatAreaID: areaID, AllowFormation: true,
+			Message: modules.WorkingMessage{Role: "user", Source: "user", Content: content},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe("已覆盖 A")
+	observe("已覆盖 B")
+	first, err := d.ClaimFormation(ctx, time.Minute)
+	if err != nil || first == nil {
+		t.Fatalf("达到阈值后应立即运行，job=%v err=%v", first, err)
+	}
+	if err := svc.processFormation(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FinishFormation(ctx, first.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	observe("新消息 A")
+	if job, err := d.ClaimFormation(ctx, time.Minute); err != nil || job != nil {
+		t.Fatalf("已覆盖消息不能计入阈值，job=%v err=%v", job, err)
+	}
+	observe("新消息 B")
+	if job, err := d.ClaimFormation(ctx, time.Minute); err != nil || job == nil {
+		t.Fatalf("第二条新消息应加速待处理任务，job=%v err=%v", job, err)
+	}
+}
+
+func TestRequestCompactionRespectsDisabledPolicy(t *testing.T) {
+	svc, d := newTestService(t)
+	ctx := context.Background()
+	svc.working = &captureWorkingStore{}
+	svc.formation = func(context.Context, string, string, []modules.WorkingMessage) ([]modules.FormationProposal, string, error) {
+		t.Fatal("禁用策略不能触发形成")
+		return nil, "", nil
+	}
+	policy, err := d.GetPolicy(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.Enabled = false
+	policy.IdleFormationSeconds = 0
+	if err := svc.SavePolicy(ctx, &policy); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := d.GetPolicy(ctx, "area-a")
+	if err != nil || stored.Enabled || stored.IdleFormationSeconds != 0 {
+		t.Fatalf("策略显式零值未持久化: %+v err=%v", stored, err)
+	}
+	if err := svc.RequestCompaction(ctx, "area-a"); !errors.Is(err, ErrPolicyDisabled) {
+		t.Fatalf("手动压缩未遵循禁用策略: %v", err)
+	}
+	if job, err := d.ClaimFormation(ctx, time.Minute); err != nil || job != nil {
+		t.Fatalf("策略禁用时不应排队，job=%v err=%v", job, err)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -16,14 +17,18 @@ import (
 
 	"JuanNiang-Neo/internal/memory/dao"
 	"JuanNiang-Neo/internal/memory/modules"
+
+	"github.com/google/uuid"
 )
 
 var (
-	ErrClosed          = errors.New("memory service closed")
-	ErrInvalidScope    = errors.New("memory: invalid scope")
-	ErrSensitive       = errors.New("memory: sensitive content rejected")
-	ErrPermission      = errors.New("memory: permission denied")
-	ErrInvalidProposal = errors.New("memory: invalid proposal")
+	ErrClosed               = errors.New("memory service closed")
+	ErrInvalidScope         = errors.New("memory: invalid scope")
+	ErrSensitive            = errors.New("memory: sensitive content rejected")
+	ErrPermission           = errors.New("memory: permission denied")
+	ErrInvalidProposal      = errors.New("memory: invalid proposal")
+	ErrFormationUnavailable = errors.New("Memory V2 压缩未就绪")
+	ErrPolicyDisabled       = errors.New("当前会话的 Memory V2 策略已禁用")
 )
 
 type WorkingStore interface {
@@ -151,16 +156,21 @@ func (s *Service) ObserveTurn(ctx context.Context, req modules.ObserveTurnReques
 	if s.working == nil {
 		return nil
 	}
+	req.Message.ObservationID = uuid.NewString()
 	if err := s.working.Append(ctx, req.ChatAreaID, req.Message, policy.WorkingWindow, time.Duration(policy.WorkingTTLSeconds)*time.Second); err != nil {
 		return fmt.Errorf("observe turn -> append working: %w", err)
 	}
 	if !req.AllowFormation {
 		return nil
 	}
-	return s.QueueFormation(ctx, req.ChatAreaID)
+	return s.queueFormation(ctx, req.ChatAreaID, policy)
 }
 
+// QueueFormation 按当前策略安排自动形成。
 func (s *Service) QueueFormation(ctx context.Context, chatAreaID string) error {
+	if s.isClosed() {
+		return ErrClosed
+	}
 	if chatAreaID == "" {
 		return ErrInvalidScope
 	}
@@ -168,10 +178,43 @@ func (s *Service) QueueFormation(ctx context.Context, chatAreaID string) error {
 	if err != nil || !policy.Enabled {
 		return err
 	}
+	return s.queueFormation(ctx, chatAreaID, policy)
+}
+
+// RequestCompaction 立即安排形成，已有任务由同一 ChatArea 的队列合并。
+func (s *Service) RequestCompaction(ctx context.Context, chatAreaID string) error {
+	if s.isClosed() {
+		return ErrClosed
+	}
+	if chatAreaID == "" {
+		return ErrInvalidScope
+	}
+	if s.working == nil || s.formation == nil {
+		return ErrFormationUnavailable
+	}
+	policy, err := s.dao.GetPolicy(ctx, chatAreaID)
+	if err != nil {
+		return err
+	}
+	if !policy.Enabled {
+		return ErrPolicyDisabled
+	}
+	return s.dao.EnqueueFormation(ctx, chatAreaID, time.Now())
+}
+
+func (s *Service) queueFormation(ctx context.Context, chatAreaID string, policy modules.MemoryPolicy) error {
 	available := time.Now().Add(time.Duration(policy.IdleFormationSeconds) * time.Second)
 	if s.working != nil {
 		if n, lerr := s.working.Len(ctx, chatAreaID); lerr == nil && n >= policy.FormationThreshold {
-			available = time.Now()
+			// 满载窗口仍包含已覆盖消息。只有未覆盖的可提取消息计入阈值。
+			state, stateErr := s.dao.GetWorkingState(ctx, chatAreaID)
+			messages, listErr := s.working.List(ctx, chatAreaID)
+			if stateErr == nil && listErr == nil {
+				pending, _ := formationWindow(state, messages)
+				if len(pending) >= policy.FormationThreshold {
+					available = time.Now()
+				}
+			}
 		}
 	}
 	return s.dao.EnqueueFormation(ctx, chatAreaID, available)
@@ -212,6 +255,9 @@ func (s *Service) ProposePluginMemory(ctx context.Context, proposal modules.Plug
 	}
 	if !policy.Enabled {
 		return nil
+	}
+	if strings.HasPrefix(proposal.DedupeKey, responseStrategyPrefix) {
+		return ErrInvalidProposal
 	}
 	proposal.Content = strings.TrimSpace(proposal.Content)
 	if utf8.RuneCountInString(proposal.Content) == 0 || utf8.RuneCountInString(proposal.Content) > 500 {
@@ -317,6 +363,8 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 	}
 
 	kinds := consumerKinds(req.Consumer, req.AllowedKinds)
+	wantStrategies := policy.Enabled && req.Consumer == modules.ConsumerAgent && req.CurrentUserID != 0 && slices.Contains(kinds, modules.KindResponseStrategy)
+	kinds = slices.DeleteFunc(kinds, func(kind modules.MemoryKind) bool { return kind == modules.KindResponseStrategy })
 	subjectUserIDs := recallSubjectUserIDs(req)
 	allowDurable := len(kinds) > 0
 	type result struct {
@@ -325,7 +373,15 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 		hits  []DenseHit
 		err   error
 	}
-	ch := make(chan result, 3)
+	ch := make(chan result, 4)
+	lanes := 3
+	if wantStrategies {
+		lanes++
+		go func() {
+			items, err := s.dao.RecentMemory(ctx, req.ChatAreaID, []int64{req.CurrentUserID}, []modules.MemoryKind{modules.KindResponseStrategy}, 8)
+			ch <- result{name: "strategies", items: items, err: err}
+		}()
+	}
 	go func() {
 		if !allowDurable {
 			ch <- result{name: "lexical"}
@@ -351,15 +407,16 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 		ch <- result{name: "dense", hits: hits, err: err}
 	}()
 
-	results := make(map[string]result, 3)
-	for i := 0; i < 3; i++ {
+	results := make(map[string]result, lanes)
+collect:
+	for range lanes {
 		select {
 		case r := <-ch:
 			if r.err == nil {
 				results[r.name] = r
 			}
 		case <-ctx.Done():
-			i = 3
+			break collect
 		}
 	}
 
@@ -367,7 +424,7 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 	ranks := make(map[string]float64)
 	addRanked := func(items []modules.MemoryItem, weight float64) {
 		for i, item := range items {
-			if !consumerAllowsItem(req.Consumer, item) {
+			if !slices.Contains(kinds, item.Kind) || !consumerAllowsItem(req.Consumer, item) {
 				continue
 			}
 			itemByID[item.ID] = item
@@ -383,7 +440,9 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 		}
 		if items, err := s.dao.GetMemoryByIDs(ctx, req.ChatAreaID, subjectUserIDs, ids); err == nil {
 			for _, item := range items {
-				itemByID[item.ID] = item
+				if slices.Contains(kinds, item.Kind) && consumerAllowsItem(req.Consumer, item) {
+					itemByID[item.ID] = item
+				}
 			}
 			for i, hit := range dense {
 				if _, ok := itemByID[hit.ID]; ok {
@@ -429,6 +488,19 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 				continue
 			}
 			break
+		}
+		for _, item := range results["strategies"].items {
+			strength := modules.EffectiveStrength(item, now)
+			if item.SubjectUserID == nil || *item.SubjectUserID != req.CurrentUserID ||
+				strength <= policy.DormantThreshold || !isCanonicalResponseStrategy(item) {
+				continue
+			}
+			if !addEntryWithinBudget(&bundle, &bundle.ResponseStrategies, modules.RecallEntry{
+				ID: item.ID, Kind: item.Kind, Content: item.Content, Source: "user_feedback",
+				Confidence: item.Confidence, Strength: strength,
+			}, req.TokenBudget) {
+				break
+			}
 		}
 		if state, err := s.dao.GetWorkingState(ctx, req.ChatAreaID); err == nil && state != nil && strings.TrimSpace(state.Summary) != "" {
 			entry := modules.RecallEntry{
@@ -537,6 +609,10 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 	if s.working == nil || s.formation == nil {
 		return nil
 	}
+	policy, err := s.dao.GetPolicy(ctx, job.ChatAreaID)
+	if err != nil || !policy.Enabled {
+		return err
+	}
 	messages, err := s.working.List(ctx, job.ChatAreaID)
 	if err != nil || len(messages) == 0 {
 		return err
@@ -549,25 +625,7 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 	if state != nil {
 		existing = state.Summary
 	}
-	formationMessages := make([]modules.WorkingMessage, 0, len(messages))
-	for _, message := range messages {
-		recordID := workingChatRecordID(message)
-		if state != nil {
-			if recordID > 0 && recordID <= state.CoveredChatRecordID {
-				continue
-			}
-			if recordID == 0 && !state.UpdatedAt.IsZero() && !message.CreatedAt.After(state.UpdatedAt) {
-				continue
-			}
-		}
-		if message.Source == "plugin" {
-			allowed, _ := message.Metadata["allow_extract"].(bool)
-			if !allowed {
-				continue
-			}
-		}
-		formationMessages = append(formationMessages, message)
-	}
+	formationMessages, covered := formationWindow(state, messages)
 	if len(formationMessages) == 0 {
 		return nil
 	}
@@ -582,6 +640,19 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 		if err := validateFormationProposal(proposal); err != nil {
 			continue
 		}
+		var sources []modules.MemorySource
+		var strategySource *modules.MemorySource
+		if proposal.Kind == modules.KindResponseStrategy {
+			proposal, strategySource = formResponseStrategy(proposal, formationMessages)
+			if strategySource == nil {
+				continue
+			}
+		} else {
+			sources = formationProposalSources(proposal, formationMessages)
+			if len(sources) == 0 {
+				continue
+			}
+		}
 		var expires *time.Time
 		if proposal.TTLSeconds > 0 {
 			t := time.Now().Add(time.Duration(proposal.TTLSeconds) * time.Second)
@@ -595,12 +666,16 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 		if err := s.prepareMemoryItem(ctx, &item); err != nil {
 			return err
 		}
-		fingerprint := sha256.Sum256([]byte(strings.Join([]string{
-			job.ID, job.ChatAreaID, string(proposal.Kind), proposal.FactKey, proposal.Content,
-		}, "\x00")))
+		fingerprintParts := []string{job.ID, job.ChatAreaID, string(proposal.Kind), proposal.FactKey, proposal.Content}
+		if strategySource != nil {
+			fingerprintParts = append(fingerprintParts, strategySource.OneBotMessageID)
+		}
+		fingerprint := sha256.Sum256([]byte(strings.Join(fingerprintParts, "\x00")))
 		item.IdempotencyKey = "formation:" + hex.EncodeToString(fingerprint[:])
-		sources := formationProposalSources(proposal, formationMessages)
-		if len(proposal.SourceRefs) > 0 && len(sources) == 0 {
+		if strategySource != nil {
+			if err := s.dao.UpsertResponseStrategy(ctx, &item, *strategySource, chatNamespace(job.ChatAreaID)); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := s.dao.UpsertMemorySources(ctx, &item, sources, chatNamespace(job.ChatAreaID)); err != nil {
@@ -610,7 +685,10 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 	if state == nil {
 		state = &modules.MemoryWorkingState{ChatAreaID: job.ChatAreaID}
 	}
-	state.Summary = sanitizeFormationSummary(summary, existing)
+	if slices.ContainsFunc(formationMessages, func(message modules.WorkingMessage) bool { return !message.ResponseFeedback }) {
+		state.Summary = sanitizeFormationSummary(summary, existing)
+	}
+	state.CoveredObservations = covered
 	state.MessageCount += len(formationMessages)
 	for _, message := range formationMessages {
 		if recordID := workingChatRecordID(message); recordID > state.CoveredChatRecordID {
@@ -621,6 +699,44 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 		return err
 	}
 	return nil
+}
+
+// formationWindow 只推进模型实际读取的快照。消息可在模型工作时追加，
+// 也可能以比已覆盖的记录更早的时间或 ID 到达 Redis。
+func formationWindow(state *modules.MemoryWorkingState, messages []modules.WorkingMessage) (pending []modules.WorkingMessage, covered []string) {
+	seen := make(map[string]struct{})
+	if state != nil {
+		for _, id := range state.CoveredObservations {
+			seen[id] = struct{}{}
+		}
+	}
+	for _, message := range messages {
+		if allowed, _ := message.Metadata["allow_extract"].(bool); message.Source == "plugin" && !allowed {
+			continue
+		}
+		id := message.ObservationID
+		if id == "" {
+			// 滚动升级后旧 Redis 项没有观察 ID，用其原始字段稳定识别。
+			key := fmt.Sprintf("%q:%q:%q:%q:%d:%d:%q", message.Role, message.Source, message.SourceRef,
+				message.MessageID, message.UserID, message.CreatedAt.UnixNano(), message.Content)
+			sum := sha256.Sum256([]byte(key))
+			id = hex.EncodeToString(sum[:])
+			if state != nil && state.CoveredObservations == nil {
+				recordID := workingChatRecordID(message)
+				if (recordID > 0 && recordID <= state.CoveredChatRecordID) ||
+					(recordID == 0 && !state.UpdatedAt.IsZero() && !message.CreatedAt.After(state.UpdatedAt)) {
+					seen[id] = struct{}{}
+				}
+			}
+		}
+		if _, ok := seen[id]; !ok {
+			pending = append(pending, message)
+		}
+		// 只保留当前窗口仍存在的覆盖 ID，数据库大小受窗口长度约束。
+		covered = append(covered, id)
+		seen[id] = struct{}{}
+	}
+	return pending, covered
 }
 
 func (s *Service) outboxLoop() {
@@ -747,6 +863,9 @@ func (s *Service) AddMemory(ctx context.Context, isAdmin bool, item modules.Memo
 	}
 	if item.Scope != modules.ScopeChatArea || item.ChatAreaID == "" {
 		return ErrInvalidScope
+	}
+	if strings.HasPrefix(item.FactKey, responseStrategyPrefix) {
+		return ErrInvalidProposal
 	}
 	item.Content = strings.TrimSpace(item.Content)
 	if item.Content == "" || utf8.RuneCountInString(item.Content) > 500 || isSensitive(item.Content) {
@@ -918,6 +1037,9 @@ func (s *Service) CorrectUserMemory(ctx context.Context, actorUserID int64, isAd
 	if !isAdmin && (item.SubjectUserID == nil || *item.SubjectUserID != actorUserID) {
 		return nil, ErrPermission
 	}
+	if item.Kind == modules.KindResponseStrategy {
+		return nil, fmt.Errorf("%w: 请通过本会话的新反馈更新应答策略", ErrInvalidProposal)
+	}
 	content = strings.TrimSpace(content)
 	if content == "" || utf8.RuneCountInString(content) > 500 || isSensitive(content) {
 		return nil, ErrInvalidProposal
@@ -1004,7 +1126,9 @@ func formationProposalSources(proposal modules.FormationProposal, messages []mod
 	if len(proposal.SourceRefs) == 0 {
 		sources := make([]modules.MemorySource, 0, len(messages))
 		for _, message := range messages {
-			sources = append(sources, sourceFromWorkingMessage(message))
+			if !message.ResponseFeedback {
+				sources = append(sources, sourceFromWorkingMessage(message))
+			}
 		}
 		return sources
 	}
@@ -1014,7 +1138,7 @@ func formationProposalSources(proposal modules.FormationProposal, messages []mod
 	}
 	sources := make([]modules.MemorySource, 0, len(wanted))
 	for i, message := range messages {
-		if _, ok := wanted[fmt.Sprintf("m%d", i+1)]; ok {
+		if _, ok := wanted[fmt.Sprintf("m%d", i+1)]; ok && !message.ResponseFeedback {
 			sources = append(sources, sourceFromWorkingMessage(message))
 		}
 	}
@@ -1080,6 +1204,12 @@ func validateFormationProposal(p modules.FormationProposal) error {
 	if p.Action != "add" && p.Action != "update" && p.Action != "supersede" {
 		return ErrInvalidProposal
 	}
+	if p.Kind == modules.KindResponseStrategy {
+		return nil // 应答策略使用单独的有限值和来源检查。
+	}
+	if strings.HasPrefix(p.FactKey, responseStrategyPrefix) {
+		return ErrInvalidProposal
+	}
 	if p.Kind != modules.KindFact && p.Kind != modules.KindProfile && p.Kind != modules.KindEpisode && p.Kind != modules.KindRelationship && p.Kind != modules.KindState && p.Kind != modules.KindGroupCulture {
 		return ErrInvalidProposal
 	}
@@ -1100,14 +1230,14 @@ func validateFormationProposal(p modules.FormationProposal) error {
 }
 
 func consumerKinds(consumer modules.Consumer, requested []modules.MemoryKind) []modules.MemoryKind {
-	var allowed []modules.MemoryKind
+	allowed := []modules.MemoryKind{modules.KindFact, modules.KindProfile, modules.KindEpisode, modules.KindRelationship, modules.KindState, modules.KindGroupCulture, modules.KindLegacySummary}
 	switch consumer {
+	case modules.ConsumerAgent:
+		allowed = append(allowed, modules.KindResponseStrategy)
 	case modules.ConsumerRelevance:
 		allowed = []modules.MemoryKind{modules.KindFact, modules.KindProfile, modules.KindEpisode, modules.KindGroupCulture}
 	case modules.ConsumerModeration:
 		allowed = []modules.MemoryKind{modules.KindGroupCulture}
-	default:
-		allowed = []modules.MemoryKind{modules.KindFact, modules.KindProfile, modules.KindEpisode, modules.KindRelationship, modules.KindState, modules.KindGroupCulture, modules.KindLegacySummary}
 	}
 	if len(requested) == 0 {
 		return allowed
@@ -1162,6 +1292,9 @@ func consumerAllowsItem(consumer modules.Consumer, item modules.MemoryItem) bool
 }
 
 func consumerAllowsWorking(consumer modules.Consumer, message modules.WorkingMessage) bool {
+	if message.ResponseFeedback {
+		return false
+	}
 	if consumer == modules.ConsumerModeration && message.Source == "plugin" {
 		return true // 仅作为用户已经看见的普通聊天上下文，不授予规则优先级。
 	}

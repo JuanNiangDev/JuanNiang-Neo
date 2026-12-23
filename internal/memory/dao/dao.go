@@ -115,14 +115,30 @@ func (d *Dao) SavePolicy(ctx context.Context, policy *modules.MemoryPolicy) erro
 	if policy.ID == "" {
 		policy.ID = uuid.NewString()
 	}
-	return d.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "scope_key"}},
-		DoUpdates: clause.AssignmentColumns([]string{
-			"chat_area_id", "working_ttl_seconds", "working_window", "formation_threshold", "idle_formation_seconds",
-			"plugin_output", "plugin_long_term", "short_decay_days", "long_decay_days", "protection_line",
-			"dormant_threshold", "dormant_grace_days", "enabled", "updated_at",
-		}),
-	}).Create(policy).Error
+	// GORM Create 会用模型默认值覆盖显式 false 和 0。事务内恢复策略零值，
+	// 避免启用状态或调度时机在保存后与请求不一致。
+	stored := *policy
+	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "scope_key"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"chat_area_id", "working_ttl_seconds", "working_window", "formation_threshold", "idle_formation_seconds",
+				"plugin_output", "plugin_long_term", "short_decay_days", "long_decay_days", "protection_line",
+				"dormant_threshold", "dormant_grace_days", "enabled", "updated_at",
+			}),
+		}).Create(&stored).Error; err != nil {
+			return err
+		}
+		if stored.Enabled != policy.Enabled || stored.IdleFormationSeconds != policy.IdleFormationSeconds {
+			return tx.Model(&modules.MemoryPolicy{}).Where("scope_key = ?", policy.ScopeKey).
+				UpdateColumns(map[string]any{"enabled": policy.Enabled, "idle_formation_seconds": policy.IdleFormationSeconds}).Error
+		}
+		return nil
+	})
+	if err == nil {
+		policy.CreatedAt, policy.UpdatedAt = stored.CreatedAt, stored.UpdatedAt
+	}
+	return err
 }
 
 func (d *Dao) GetPluginPolicy(ctx context.Context, ppid string) (*modules.PluginMemoryPolicy, error) {
@@ -156,7 +172,7 @@ func (d *Dao) SaveWorkingState(ctx context.Context, state *modules.MemoryWorking
 	}
 	return d.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "chat_area_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"summary", "covered_chat_record_id", "message_count", "updated_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"summary", "covered_chat_record_id", "covered_observations", "message_count", "updated_at"}),
 	}).Create(state).Error
 }
 
@@ -172,28 +188,17 @@ func (d *Dao) GetWorkingState(ctx context.Context, chatAreaID string) (*modules.
 // EnqueueFormation 合并同一 ChatArea 尚未执行的形成任务。运行中的任务不
 // 吞掉新请求：它执行期间到达的消息会合并到一个后继 pending 任务。
 func (d *Dao) EnqueueFormation(ctx context.Context, chatAreaID string, availableAt time.Time) error {
-	return d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var job modules.MemoryFormationJob
-		err := tx.Where("chat_area_id = ? AND status = ?", chatAreaID, modules.JobPending).
-			Order("created_at ASC").First(&job).Error
-		if err == nil {
-			if availableAt.Before(job.AvailableAt) {
-				return tx.Model(&job).Updates(map[string]any{"available_at": availableAt, "updated_at": time.Now()}).Error
-			}
-			return nil
-		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-		job = modules.MemoryFormationJob{
-			ID:             uuid.NewString(),
-			ChatAreaID:     chatAreaID,
-			Status:         modules.JobPending,
-			IdempotencyKey: chatAreaID + ":" + uuid.NewString(),
-			AvailableAt:    availableAt,
-		}
-		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&job).Error
-	})
+	id := uuid.NewString()
+	job := modules.MemoryFormationJob{
+		ID: id, ChatAreaID: chatAreaID, Status: modules.JobPending,
+		IdempotencyKey: chatAreaID + ":" + id, AvailableAt: availableAt,
+	}
+	return d.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:     []clause.Column{{Name: "chat_area_id"}},
+		TargetWhere: clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "status = 'pending'"}}},
+		DoUpdates:   clause.AssignmentColumns([]string{"available_at", "updated_at"}),
+		Where:       clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "excluded.available_at < memory_formation_jobs.available_at"}}},
+	}).Create(&job).Error
 }
 
 func (d *Dao) ClaimFormation(ctx context.Context, lease time.Duration) (*modules.MemoryFormationJob, error) {

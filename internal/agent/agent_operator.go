@@ -155,18 +155,12 @@ func (h *HagoCenter) SetToolActive(ctx context.Context, name string, active bool
 	return nil
 }
 
+// CompactMemory 立即排队当前 ChatArea 的 Memory V2 形成任务。
 func (h *HagoCenter) CompactMemory(ctx context.Context, chatAreaID string) error {
-	if h.Memory == nil {
-		return fmt.Errorf("memory 未初始化")
+	if !h.memoryV2Active(chatAreaID) {
+		return fmt.Errorf("当前会话未启用 Memory V2")
 	}
-	if !h.legacyMemoryWritesEnabled() {
-		return fmt.Errorf("Memory V1 写入已由 MEMORY_V1_WRITE_ENABLED=false 禁用")
-	}
-	llm := h.Providers.SelectModel(provider.ModelTypeText)
-	if llm == nil {
-		return fmt.Errorf("无可用 Text 模型")
-	}
-	return h.Memory.CompactShortTermMemory(ctx, chatAreaID, llm)
+	return h.MemoryV2.Service.RequestCompaction(ctx, chatAreaID)
 }
 
 func (h *HagoCenter) GetChatAreaID(userID, groupID int64, messageType string) string {

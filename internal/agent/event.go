@@ -580,7 +580,7 @@ func (h *HagoCenter) writeBatchToMemory(ctx context.Context, events []adapter.Ev
 					Role:    "user",
 					Content: mu,
 					MsgID:   msgID,
-				}); err != nil {
+				}, !h.memoryV2Active(chatArea.ID)); err != nil {
 					log.Warn("批次消息写入短期记忆失败", "area_id", chatArea.ID, "err", err)
 				}
 			}
@@ -1063,8 +1063,9 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 		if ev.Message.MessageID != 0 {
 			sourceRef = strconv.FormatInt(ev.Message.MessageID, 10)
 		}
-		_, _ = h.Session.AppendRecordWithSource(ctx, chatArea.ID, ev.Message.UserID, "user", strings.TrimSpace(ev.Message.RawMessage), 0, nil,
+		record, _ := h.Session.AppendRecordWithSource(ctx, chatArea.ID, ev.Message.UserID, "user", strings.TrimSpace(ev.Message.RawMessage), 0, nil,
 			models.ChatSourceUser, sourceRef, nil)
+		h.observeResponseFeedback(ctx, ev, record)
 	}
 
 	// 将 per-message 状态注入 context（避免 HagoCenter 共享字段数据竞争）
@@ -1210,7 +1211,7 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 				h.recordChat(ctx, chatArea.ID, userID, "assistant", text, tokens, callsJSON)
 				if h.Memory != nil {
 					if h.legacyMemoryWritesEnabled() {
-						h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{Role: "assistant", Content: text})
+						h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{Role: "assistant", Content: text}, !h.memoryV2Active(chatArea.ID))
 					}
 				}
 			}
@@ -1227,7 +1228,7 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 				h.recordChat(ctx, chatArea.ID, userID, "assistant", assistantContent, int(totalTokens), callsJSON)
 				if h.Memory != nil {
 					if h.legacyMemoryWritesEnabled() {
-						h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{Role: "assistant", Content: assistantContent})
+						h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{Role: "assistant", Content: assistantContent}, !h.memoryV2Active(chatArea.ID))
 					}
 				}
 			}

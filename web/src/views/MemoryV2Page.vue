@@ -27,8 +27,8 @@
         <v-row dense>
           <v-col cols="6" md="2"><v-text-field v-model.number="policy.working_ttl_seconds" label="工作 TTL（秒）" type="number" /></v-col>
           <v-col cols="6" md="2"><v-text-field v-model.number="policy.working_window" label="窗口消息数" type="number" /></v-col>
-          <v-col cols="6" md="2"><v-text-field v-model.number="policy.formation_threshold" label="形成阈值" type="number" /></v-col>
-          <v-col cols="6" md="2"><v-text-field v-model.number="policy.idle_formation_seconds" label="空闲形成（秒）" type="number" /></v-col>
+          <v-col cols="6" md="2"><v-text-field v-model.number="policy.formation_threshold" label="新消息压缩阈值" type="number" /></v-col>
+          <v-col cols="6" md="2"><v-text-field v-model.number="policy.idle_formation_seconds" label="低于阈值等待（秒）" type="number" /></v-col>
           <v-col cols="6" md="2"><v-select v-model="policy.plugin_output" label="插件输出" :items="['working', 'none']" /></v-col>
           <v-col cols="6" md="2"><v-select v-model="policy.plugin_long_term" label="插件长期" :items="['explicit', 'extract']" /></v-col>
           <v-col cols="6" md="2"><v-text-field v-model.number="policy.short_decay_days" label="短期衰减（天）" type="number" /></v-col>
@@ -51,7 +51,7 @@
       <v-card-title class="d-flex align-center">记忆条目<v-spacer /><v-btn size="small" variant="tonal" @click="showAdd = !showAdd">手工新增</v-btn></v-card-title>
       <v-card-text>
         <v-row dense>
-          <v-col cols="6" md="2"><v-select v-model="filters.kind" clearable label="kind" :items="kinds" /></v-col>
+          <v-col cols="6" md="2"><v-select v-model="filters.kind" clearable label="kind" :items="[...kinds, 'response_strategy']" /></v-col>
           <v-col cols="6" md="2"><v-select v-model="filters.status" clearable label="status" :items="statuses" /></v-col>
           <v-col cols="6" md="3"><v-text-field v-model="filters.ppid" label="插件 PPID" /></v-col>
           <v-col cols="6" md="3"><v-text-field v-model="filters.execution_id" label="execution ID" /></v-col>
@@ -82,7 +82,7 @@
               <td>v{{ item.version }}</td>
               <td class="text-no-wrap">
                 <v-btn v-if="item.status === 'active' || item.status === 'dormant'" :icon="item.pinned_at ? 'mdi-pin-off' : 'mdi-pin'" size="x-small" variant="text" @click="togglePin(item)" />
-                <v-btn v-if="item.status === 'active' || item.status === 'dormant'" icon="mdi-pencil" size="x-small" variant="text" @click="correctItem(item)" />
+                <v-btn v-if="item.kind !== 'response_strategy' && (item.status === 'active' || item.status === 'dormant')" icon="mdi-pencil" size="x-small" variant="text" @click="correctItem(item)" />
                 <v-btn v-if="item.status === 'active'" icon="mdi-cancel" size="x-small" variant="text" color="error" @click="disableItem(item.id)" />
               </td>
             </tr>

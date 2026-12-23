@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"JuanNiang-Neo/internal/core/models"
 	"JuanNiang-Neo/internal/memory/modules"
 
 	"github.com/google/uuid"
@@ -13,7 +14,8 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestPostgresNullableUUIDAndMemberScope(t *testing.T) {
+func openPostgresMemoryTest(t *testing.T) (*gorm.DB, *Dao) {
+	t.Helper()
 	dsn := os.Getenv("TEST_PG_DSN")
 	if dsn == "" {
 		t.Skip("TEST_PG_DSN is not set")
@@ -22,6 +24,11 @@ func TestPostgresNullableUUIDAndMemberScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.Exec("CREATE EXTENSION IF NOT EXISTS pg_trgm").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -30,6 +37,61 @@ func TestPostgresNullableUUIDAndMemberScope(t *testing.T) {
 	if err := dao.Setup(ctx); err != nil {
 		t.Fatal(err)
 	}
+	return db, dao
+}
+
+func TestPostgresResponseStrategyUsesLiveEvidence(t *testing.T) {
+	db, dao := openPostgresMemoryTest(t)
+	ctx := context.Background()
+	if err := db.AutoMigrate(&models.ChatArea{}, &models.ChatRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	area := models.ChatArea{ID: uuid.NewString(), AreaType: models.AreaTypeGroup, TargetID: 12345}
+	if err := db.Create(&area).Error; err != nil {
+		t.Fatal(err)
+	}
+	record := models.ChatRecord{
+		ChatAreaID: area.ID, UserID: 42, Source: models.ChatSourceUser, Role: "user", SourceRef: "801",
+		Content: "以后简短一点", ContentHash: "feedback-hash",
+	}
+	if err := db.Create(&record).Error; err != nil {
+		t.Fatal(err)
+	}
+	item := modules.MemoryItem{
+		Scope: modules.ScopeChatArea, ChatAreaID: area.ID, SubjectUserID: &record.UserID,
+		Kind: modules.KindResponseStrategy, FactKey: "response_strategy:response_detail", Content: "简短回复",
+	}
+	source := modules.MemorySource{OneBotMessageID: record.SourceRef, ContentHash: record.ContentHash, SourceType: "user", SourceTime: time.Now()}
+	t.Cleanup(func() {
+		db.Where("memory_item_id = ?", item.ID).Delete(&modules.MemorySource{})
+		db.Where("memory_item_id = ?", item.ID).Delete(&modules.MemoryIndexOutbox{})
+		db.Unscoped().Where("id = ?", item.ID).Delete(&modules.MemoryItem{})
+		db.Unscoped().Delete(&record)
+		db.Unscoped().Delete(&area)
+	})
+	if err := dao.UpsertResponseStrategy(ctx, &item, source, "chat_area:"+area.ID); err != nil {
+		t.Fatal(err)
+	}
+	sources, err := dao.ListSources(ctx, item.ID)
+	if err != nil || len(sources) != 1 || sources[0].ChatRecordID == nil || *sources[0].ChatRecordID != record.ID {
+		t.Fatalf("未绑定有效反馈来源: %+v err=%v", sources, err)
+	}
+	if err := db.Model(&record).Update("forgotten_at", time.Now()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dao.RevokeChatRecordSources(ctx, record.ID, record.UserID, "withdrawn"); err != nil {
+		t.Fatal(err)
+	}
+	replay := item
+	replay.ID = ""
+	if err := dao.UpsertResponseStrategy(ctx, &replay, source, "chat_area:"+area.ID); err != nil || replay.ID != "" {
+		t.Fatalf("已撤销反馈不能重放: id=%q err=%v", replay.ID, err)
+	}
+}
+
+func TestPostgresNullableUUIDAndMemberScope(t *testing.T) {
+	db, dao := openPostgresMemoryTest(t)
+	ctx := context.Background()
 
 	areaID := "pg-test-" + uuid.NewString()
 	item := modules.MemoryItem{
@@ -98,5 +160,61 @@ func TestPostgresNullableUUIDAndMemberScope(t *testing.T) {
 	}
 	if len(items) != 1 || items[0].SubjectUserID == nil || *items[0].SubjectUserID != userA {
 		t.Fatalf("postgres member scope leaked: %+v", items)
+	}
+}
+
+func TestPostgresCompactionQueueAndCoverage(t *testing.T) {
+	db, dao := openPostgresMemoryTest(t)
+	ctx := context.Background()
+	areaID := "pg-test-" + uuid.NewString()
+	t.Cleanup(func() {
+		db.Where("chat_area_id = ?", areaID).Delete(&modules.MemoryFormationJob{})
+		db.Where("chat_area_id = ?", areaID).Delete(&modules.MemoryWorkingState{})
+		db.Where("chat_area_id = ?", areaID).Delete(&modules.MemoryPolicy{})
+	})
+	if err := dao.EnqueueFormation(ctx, areaID, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	var pending modules.MemoryFormationJob
+	if err := db.Where("chat_area_id = ?", areaID).First(&pending).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := dao.EnqueueFormation(ctx, areaID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := dao.EnqueueFormation(ctx, areaID, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	var jobs []modules.MemoryFormationJob
+	if err := db.Where("chat_area_id = ?", areaID).Find(&jobs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 || jobs[0].ID != pending.ID || !jobs[0].AvailableAt.Before(pending.AvailableAt) {
+		t.Fatalf("待处理任务未合并或加速: %+v", jobs)
+	}
+	state := &modules.MemoryWorkingState{ChatAreaID: areaID, CoveredObservations: []string{"old"}}
+	if err := dao.SaveWorkingState(ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	state.CoveredObservations = []string{"current"}
+	if err := dao.SaveWorkingState(ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := dao.GetWorkingState(ctx, areaID)
+	if err != nil || loaded == nil || len(loaded.CoveredObservations) != 1 || loaded.CoveredObservations[0] != "current" {
+		t.Fatalf("工作窗口覆盖状态未持久化: %+v err=%v", loaded, err)
+	}
+	policy, err := dao.GetPolicy(ctx, areaID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.ID, policy.ChatAreaID, policy.ScopeKey = "", areaID, "chat_area:"+areaID
+	policy.Enabled, policy.IdleFormationSeconds = false, 0
+	if err := dao.SavePolicy(ctx, &policy); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := dao.GetPolicy(ctx, areaID)
+	if err != nil || saved.Enabled || saved.IdleFormationSeconds != 0 {
+		t.Fatalf("会话策略的显式零值未持久化: %+v err=%v", saved, err)
 	}
 }
