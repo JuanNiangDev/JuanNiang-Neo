@@ -304,30 +304,7 @@ MCP（Model Context Protocol，SSE 传输）服务器配置 CRUD，支持运行�
 
 ## 6. Memory
 
-短期/长期记忆**配置**管理（按 ChatArea）。短期消息实际存 Redis，长期条目存 Postgres，本组接口只管理配置元数据。对话时长期记忆默认**按消息语义召回**（gram → pg_trgm 倒排候选 + similarity 排序，空候选回退最近 5 条），环境变量 `LTM_RECALL_MODE=recent` 可回退旧行为。
-
-### GET /memory/:chatAreaID/short-term
-获取短期记忆配置，不存在则自动创建（`window_size=100, auto_compact=true`）。
-
-**data** `ShortTermMemoryResp`: `id`、`chat_area_id`、`window_size` int、`auto_compact` bool、`created_at`。
-
-### PUT /memory/:chatAreaID/short-term
-更新短期记忆配置，同步运行时 MemoryGroup。
-
-**Body**: `window_size` int、`auto_compact` bool（均必填）。**data** `ShortTermMemoryResp`。
-
-### GET /memory/:chatAreaID/long-term
-获取长期记忆配置，不存在自动创建（`hot_area_size=10, hot_memory_ttl=86400`）。
-
-**data** `LongTermMemoryResp`: `id`、`chat_area_id`、`hot_area_size` int、`hot_memory_ttl` int（秒）、`created_at`。
-
-### PUT /memory/:chatAreaID/long-term
-更新长期记忆配置。
-
-**Body**: `hot_area_size` int、`hot_memory_ttl` int（均必填）。**data** `LongTermMemoryResp`。
-
-> 上述 V1 配置与 `/memory/sync-rag*` 已弃用，响应带 `Deprecation: true` 和
-> `Sunset: Wed, 20 Jan 2027 00:00:00 GMT`。迁移到以下 Memory V2 管理接口。
+V1 配置与 sync-rag API 已移除。旧前端入口重定向到 `/memory-v2`，升级通过 CLI 显式导入。
 
 ### Memory V2
 
@@ -346,7 +323,7 @@ Social Memory V2.1 以 Postgres 为事实来源，所有条目严格按 ChatArea
 | GET | `/memory-v2/users/:userID/items?chat_area_id=` | 查看该成员在指定 ChatArea 的画像和经历 |
 | POST | `/memory-v2/evidence/chat-records/:id/forget` | 原文 tombstone 与派生记忆来源级联失效 |
 | GET/PUT | `/memory-v2/policies/:chatAreaID` | 获取/保存 ChatArea policy；`_global` 表示全局默认 |
-| GET/POST | `/memory-v2/persona` | 列出或保存 core / learned_style / autobiographical 人格条目 |
+| GET/POST | `/memory-v2/persona` | 列出或创建 learned_style / autobiographical 条目；核心人格归属 personality Prompt |
 | GET | `/memory-v2/plugin-items` | 按 PPID、execution、kind 查询插件记忆 |
 | GET | `/memory-v2/plugin-executions` | 按 ChatArea、PPID、状态查询插件 execution 审计链 |
 | GET | `/memory-v2/plugin-policies` | 列出单插件策略覆盖 |
@@ -1107,13 +1084,9 @@ txt 导入黑名单违禁语录（multipart `file`，一行一个，≤1MB/≤20
 ### POST /group-mgr/test
 链路测试（不处罚、不写库）。**Body** `{text string}`。**data** `GroupMgrTestResp`: `text`、`card`、`word`、`word_cat`、`rag_ok`、`black_score`、`black_phrase`、`verdict`（punish/review/pass）、`reason`。
 
-### POST /memory/sync-rag
-
-长期记忆手动全量同步向量库（`LongTermMemItem` 按 50 条/批幂等 upsert，补齐 Compact 双写前的历史记忆）。RAG 未启用返回 `ready:false` + 提示。**data** `{ready bool, synced int, failed int, total int}`。
-
 ### 记忆 / 白名单 GC
 
-- 长期记忆 GC（`HagoCenter.StartLongTermMemoryGC`）：默认 7 天执行一次，清理最近周期内未召回（`last_recalled_at` 为空或超期）的 5 条（Postgres + RAG 双删）。周期 `LongTermMemory.GCIntervalDays`，记忆页可配置。
+- Memory V2 GC 按区域策略进行强度衰减、休眠和过期，通过 outbox 同步索引。旧长期记忆 GC 已移除。
 - 白名单语录 GC（`Manager.StartWhiteGC`）：默认 7 天执行一次，清理最近周期内未命中（`last_used_at` 为空或超期）的 5 条白名单语录（Postgres + RAG 双删）。周期 `GroupMgrConfig.WhiteGCIntervalDays`，群管理参数面板可配置。
 
 ---
@@ -1131,3 +1104,19 @@ txt 导入黑名单违禁语录（multipart `file`，一行一个，≤1MB/≤20
 | 前端未构建（`index.html` 缺失） | 200 + 引导提示页（"请先构建前端"） |
 
 实现：`internal/web/web.go::SPAHandler(webDir)`，在 `engine.New` 中通过 `h.NoRoute(...)` 注册；不嵌入二进制，磁盘上 `WEB_DIR`（默认 `web/dist`）为准；开发期 Vite `:3000` 代理 `/api`→`:8090`，Go 的 fallback 不会被触发。
+
+### Prompt V2 与证据接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET/POST | `/memory-v2/persona` | 列表/创建表达风格、自传候选 |
+| GET/PUT/DELETE | `/memory-v2/persona/:id` | 详情/修改/软删除；核心人格不接受 |
+| PUT | `/memory-v2/persona/:id/toggle` | `{is_active}` 激活/停用 |
+| GET | `/memory-v2/plugin-policies/catalog` | 已安装、停用及卸载后留存策略；返回 manifest、override、current 与策略来源 |
+| PUT | `/memory-v2/plugin-policies/:ppid` | 保存覆盖，不得突破 manifest 或区域策略限制 |
+| GET | `/chat-areas/:id/evidence` | 全部新旧原文的分页脱敏投影 |
+| GET | `/chat-areas/:id/evidence/:recordID` | 同时校验区域和记录 ID 的详情 |
+| POST | `/chat-areas/:id/evidence/:recordID/forget` | 撤销原文，级联派生记忆、摘要及审计投影 |
+| GET | `/memory-v2/status` | 最近 CLI 运行、导入数量、形成及索引队列 |
+
+证据列表支持 `source=user/agent/plugin/groupmgr/legacy`、`status=visible/revoked`、RFC3339 `from/through`（左闭右开）、`limit=1..100` 和非负 `offset`。正文与工具摘要先脱敏再限长；敏感内容仅元数据，已撤销记录正文屏蔽。证据不是仅从 memory_sources 反查的子集，也不受历史归档切换点截断。

@@ -32,7 +32,6 @@
 | `REDIS_PASSWORD` | `root` | |
 | `REDIS_DB` | `0` | Redis 逻辑库索引|
 | `REDIS_PREFIX` | `juan:` | ⚠ 未在 `.env.example` 但 `cache.NewCache` 实际读取|
-| `LTM_RECALL_MODE` | `semantic` | 长期记忆对话召回模式：`semantic`=按消息语义召回（pg_trgm 倒排候选 + similarity 排序，空候选回退最近）；`recent`=旧行为（最近 N 条）|
 | `IMG_DIR` | `data/imgs` | 图床图片存储目录（`imgstore`；元数据在 DB `image_assets`）|
 | `T2I_BASE_URL` | (空/注释) | ⚠ 仅文档；运行时实际从 DB `t2i_configs` 读取|
 | `SANDBOX_BASE_URL` | (空/注释) | ⚠ 同上，从 DB `sandbox_configs` 读取|
@@ -402,3 +401,6 @@ WantedBy=multi-user.target
 **Q: 想只换前端不重编 Go？** A: 可以——前端是磁盘文件，`WEB_DIR` 指向新 `web/dist` 即可；二进制不嵌入它。
 
 **Q: `internal/core/handler/` 是什么？** A: 当前为空目录占位，天真以为有 handler 包会失望；核心逻辑在 `dao`/`acl`/`cache` 里。
+## 记忆旧版本升级
+
+新版本只提供 Memory V2，启动前使用 `--migrate-memory-v2 --dry-run` 预览，再正式迁移。旧记忆专属表保留为只读归档。详细步骤见 [Memory V2 升级与 Prompt V2](memory-v2-upgrade.md)。

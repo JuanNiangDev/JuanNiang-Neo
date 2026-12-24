@@ -27,7 +27,7 @@
 | 加一条 Web API | `internal/api/router/router.go`（121 路由在此注册 + `/health`）、`internal/api/service/service.go`（handler）、`internal/api/dto/` |
 | 加 Agent 内置工具 | `internal/agent/tool/builtin.go::RegisterBuiltinTools`；参考既有 `send_*_msg`/`browser_search` 等 |
 | 接新 LLM 协议 | `internal/agent/provider/provider.go`（现 OpenAI 兼容 + Eino ADK adapter），实现 `Provider` 接口 |
-| 加记忆类型 | `internal/agent/memory/` 子包：`shortterm/`（Redis 滑窗，默认 100 条 + AutoCompact）、`longterm/`（PG + HotArea）、`skillmem/`（技能记忆） |
+| 加记忆类型 | `internal/memory/modules` 定义类型，`service` 校验和召回，`dao` 持久化；装配见 `runtime.go` |
 | 加日志模块 | `internal/logging/`（`github.com/fatih/color` 彩色 stdout + JSON + WARN+ 调用栈 + Hub/SSE + GORM SQL + Web UI） |
 | 调整 Agent 并发限制 | `internal/agent/concurrency.go`（默认 8/ChatArea） |
 | 调整相关性判断优化 | `internal/agent/reply_strategy.go`（规则快路径/批量判断/超时/失败策略）+ `event.go::filterRelevant`（缓存/冷却/刷屏降级编排）+ `agent.go`（判断信号量/热聊统计） |
@@ -52,7 +52,7 @@ internal/
   agent/        Agent 核心 — Eino ADK (adk.ChatModelAgent + adk.Runner + ConcurrencyManager)
     provider/   OpenAI 兼容客户端 (Chat / Vision + Eino model adapter)
     mcp/        MCP 客户端 (mark3labs/mcp-go SSE)
-    memory/     记忆子系统: shortterm(Redis 滑窗 100 条 + AutoCompact) / longterm(PG+HotArea) / skillmem(技能记忆)
+    # Memory V2 位于 internal/memory/，不再是 agent 子包
     prompt/     系统锁定提示词 + 拼接
     session/    会话 + ChatRecord 持久化
     skill/      关键词/正则技能匹配
@@ -90,7 +90,7 @@ docs/                   本文档树
 | CronJobManager (robfig/cron + on_cronjob 回调) | ✅ |
 | Provider (OpenAI 兼容 + 流式 + Vision) | ✅ |
 | MCP (SSE) | ✅ |
-| Memory (shortterm Redis 100 条滑窗 + AutoCompact / longterm PG+HotArea / skillmem) | ✅ |
+| Memory V2（Postgres 事实来源 / Redis 工作窗口 / 形成学习 / RAG outbox） | ✅ |
 | Prompt (SystemLocked + BuildFullContext，工具感知走 Eino tools 参数不拼入提示词) | ✅ |
 | ToolRegistry + 内置工具 | ✅（除 `vision` builtin 只返回提示，真 Vision 走 reply_strategy.go）|
 | Lua 插件引擎 + 命令树 + 系统 SDK + 系统插件 | ✅ |
@@ -129,11 +129,11 @@ docs/                   本文档树
 ## 数据模型与持久化策略
 
 - Postgres 拥有**所有**持久状态（23 张表，见 `internal/core/core.go::AutoMigrate`）
-- Redis 仅作：短期记忆滑动窗口（`shortterm:msgs:<areaID>` List）、PubSub 任务结果通知、插件/Agent 任意缓存
+- Redis 仅作：短期记忆滑动窗口（`memory:v2:working:<areaID>` List）、PubSub 任务结果通知、插件/Agent 任意缓存
 - `ChatRecord.id` 为自增 int64（不是 UUID，多数表用 UUID），保留这个差异
 - 单行配置表（`Onebot11Adapter`/`WebhookConfig`/`T2IConfig`/`SandboxConfig`）固定 `id=1`，首次 `InitConfig` 用 `OnConflict DoNothing` 建默认行
 - `ReplyStrategyConfig` 无 `DeletedAt`（单例）
-- 长期记忆 `Embedding []byte` 字段已就位但**当前未做向量检索**；对话召回走**语义匹配**（消息 gram → pg_trgm GIN 倒排候选 + `similarity` 排序，空候选回退最近条目；环境变量 `LTM_RECALL_MODE=recent` 可回退为纯最近召回）
+- 记忆召回由 V2 多路融合完成：dense RAG、pg_trgm/词法、时间重要度；SQL 再验证 ChatArea 和成员范围。
 
 ## 改动检查流程
 
@@ -190,3 +190,5 @@ DTO 转换集中在 `dto/transfer.go`，枚举预定义在 `dto/response.go`。
 - 不要把 `web/node_modules/`、`web/dist/`、`bin/`、`data/`、`docs/` 改动意外提交（`.gitignore` 已排除 `data/pluggins/`）
 - 系统插件 `internal/pluggin/systemplugin/` 是内嵌资源，修改需在 `go:embed` 范围内
 - 不要修复 `pluggin` 拼写、不要翻译中英混排的注释/标识符
+
+> 当前记忆与人格实现见 [Memory V2 升级与 Prompt V2](memory-v2-upgrade.md)；旧 Memory V1 调用栈已下线。
