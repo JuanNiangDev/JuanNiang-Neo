@@ -39,9 +39,6 @@ type Bundle struct {
 	Prompt          *PromptDAO
 	ChatArea        *ChatAreaDAO
 	Session         *SessionDAO
-	ShortTermMemory *ShortTermMemoryDAO
-	LongTermMemory  *LongTermMemoryDAO
-	LongTermMemItem *LongTermMemoryItemDAO
 	BackgroundTask  *BackgroundTaskDAO
 	ChatRecord      *ChatRecordDAO
 	Plugin          *PluginDAO
@@ -53,7 +50,6 @@ type Bundle struct {
 	Webhook         *WebhookConfigDAO
 	CronJob         *CronJobDAO
 	ReplyStrategy   *ReplyStrategyDAO
-	SkillMemory     *SkillMemoryDAO
 	TokenUsageDaily *TokenUsageDailyDAO
 	Knowledge       *KnowledgeDAO
 	Image           *ImageDAO
@@ -75,9 +71,6 @@ func NewBundle(db *gorm.DB) *Bundle {
 		Prompt:          NewPromptDAO(db),
 		ChatArea:        NewChatAreaDAO(db),
 		Session:         NewSessionDAO(db),
-		ShortTermMemory: NewShortTermMemoryDAO(db),
-		LongTermMemory:  NewLongTermMemoryDAO(db),
-		LongTermMemItem: NewLongTermMemoryItemDAO(db),
 		BackgroundTask:  NewBackgroundTaskDAO(db),
 		ChatRecord:      NewChatRecordDAO(db),
 		Plugin:          NewPluginDAO(db),
@@ -89,7 +82,6 @@ func NewBundle(db *gorm.DB) *Bundle {
 		Webhook:         NewWebhookConfigDAO(db),
 		CronJob:         NewCronJobDAO(db),
 		ReplyStrategy:   NewReplyStrategyDAO(db),
-		SkillMemory:     NewSkillMemoryDAO(db),
 		TokenUsageDaily: NewTokenUsageDailyDAO(db),
 		Knowledge:       NewKnowledgeDAO(db),
 		Image:           NewImageDAO(db),

@@ -282,18 +282,6 @@ type AddACLRuleReq struct {
 
 // ---------- Memory ----------
 
-type UpdateShortTermMemoryReq struct {
-	WindowSize  int  `json:"window_size"`
-	AutoCompact bool `json:"auto_compact"`
-}
-
-type UpdateLongTermMemoryReq struct {
-	HotAreaSize  int `json:"hot_area_size"`
-	HotMemoryTTL int `json:"hot_memory_ttl"`
-	// GCIntervalDays 记忆 GC 周期（天）：0 表示不修改（保持原值）
-	GCIntervalDays int `json:"gc_interval_days"`
-}
-
 // ---------- T2I ----------
 
 type UpdateT2IConfigReq struct {

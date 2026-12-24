@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	crand "crypto/rand"
+	"database/sql"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
@@ -20,12 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"database/sql"
-
-	"JuanNiang-Neo/internal/adapter"
-	"JuanNiang-Neo/internal/agent/provider"
-	"JuanNiang-Neo/internal/metrics"
-
 	"github.com/google/uuid"
 	lua "github.com/yuin/gopher-lua"
 	"gopkg.in/yaml.v3"
@@ -34,9 +29,12 @@ import (
 	ragcaller "JuanNiang-Neo/infrastructure/rag/handler"
 	sandboxcaller "JuanNiang-Neo/infrastructure/sandbox/handler"
 	t2icaller "JuanNiang-Neo/infrastructure/t2i/handler"
+	"JuanNiang-Neo/internal/adapter"
+	"JuanNiang-Neo/internal/agent/provider"
 	"JuanNiang-Neo/internal/core/cache"
 	"JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/ragtag"
+	"JuanNiang-Neo/internal/metrics"
 )
 
 // ---------- 清单 ----------
@@ -451,6 +449,13 @@ func (pe *PluginEngine) LoadAll() error {
 		// 读取 manifest 判断 enabled 状态（非系统插件且 enabled=false 则跳过）
 		manifest, _ := pe.readManifest(filepath.Join(pe.basePath, entry.Name()))
 		if manifest != nil && !manifest.Enabled && !manifest.System {
+			// 停用的旧插件也需要稳定 PPID，供策略目录编辑与后续启用复用。
+			if manifest.PPID == "" {
+				manifest.PPID = newPluginUUID()
+				if err := pe.writeManifest(filepath.Join(pe.basePath, entry.Name()), manifest); err != nil {
+					log.Warn("停用插件 PPID 写回失败", "name", entry.Name(), "err", err)
+				}
+			}
 			log.Info("插件已禁用，跳过加载", "name", entry.Name())
 			continue
 		}
@@ -599,6 +604,8 @@ func (pe *PluginEngine) ListMaps() []map[string]any {
 		entry := map[string]any{
 			"id":               name, // 目录名，用于 API 操作 (toggle/delete)
 			"name":             m.Name,
+			"ppid":             m.PPID,
+			"memory":           m.Memory.normalized(),
 			"version":          m.Version,
 			"author":           m.Author,
 			"description":      m.Description,
@@ -637,6 +644,8 @@ func (pe *PluginEngine) ListMaps() []map[string]any {
 			out = append(out, map[string]any{
 				"id":               entry.Name(), // 目录名，用于 API 操作
 				"name":             manifest.Name,
+				"ppid":             manifest.PPID,
+				"memory":           manifest.Memory.normalized(),
 				"version":          manifest.Version,
 				"author":           manifest.Author,
 				"description":      manifest.Description,

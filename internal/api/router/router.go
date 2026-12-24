@@ -3,11 +3,11 @@ package router
 import (
 	"context"
 
-	"JuanNiang-Neo/internal/api/middleware"
-	"JuanNiang-Neo/internal/api/service"
-
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
+
+	"JuanNiang-Neo/internal/api/middleware"
+	"JuanNiang-Neo/internal/api/service"
 )
 
 func RegisterRoutes(h *server.Hertz, svc *service.Service) {
@@ -44,15 +44,7 @@ func RegisterRoutes(h *server.Hertz, svc *service.Service) {
 	api.PUT("/mcp/:id/toggle", auth, svc.ToggleMCPServer)
 	api.GET("/mcp/:id/check", auth, svc.CheckMCPServer)
 
-	// Memory
-	api.GET("/memory/:chatAreaID/short-term", auth, svc.GetShortTermMemoryConfig)
-	api.PUT("/memory/:chatAreaID/short-term", auth, svc.UpdateShortTermMemoryConfig)
-	api.GET("/memory/:chatAreaID/long-term", auth, svc.GetLongTermMemoryConfig)
-	api.PUT("/memory/:chatAreaID/long-term", auth, svc.UpdateLongTermMemoryConfig)
-	api.POST("/memory/sync-rag", auth, svc.SyncMemoryRAG)
-	api.GET("/memory/sync-rag/stream", auth, svc.SyncMemoryRAGStream)
-
-	// Memory V2 管理面。旧 /memory/:chatAreaID/* 端点保留一个版本并已弃用。
+	// Agent Memory V2
 	api.GET("/memory-v2/items", auth, svc.ListMemoryV2Items)
 	api.GET("/memory-v2/status", auth, svc.GetMemoryV2Status)
 	api.POST("/memory-v2/items", auth, svc.AddMemoryV2Item)
@@ -64,10 +56,15 @@ func RegisterRoutes(h *server.Hertz, svc *service.Service) {
 	api.POST("/memory-v2/evidence/chat-records/:id/forget", auth, svc.ForgetMemoryV2Evidence)
 	api.GET("/memory-v2/policies/:chatAreaID", auth, svc.GetMemoryV2Policy)
 	api.PUT("/memory-v2/policies/:chatAreaID", auth, svc.SaveMemoryV2Policy)
+	api.GET("/memory-v2/persona/:id", auth, svc.GetMemoryV2Persona)
+	api.PUT("/memory-v2/persona/:id", auth, svc.UpdateMemoryV2Persona)
+	api.PUT("/memory-v2/persona/:id/toggle", auth, svc.ToggleMemoryV2Persona)
+	api.DELETE("/memory-v2/persona/:id", auth, svc.DeleteMemoryV2Persona)
 	api.GET("/memory-v2/persona", auth, svc.ListMemoryV2Persona)
 	api.POST("/memory-v2/persona", auth, svc.SaveMemoryV2Persona)
 	api.GET("/memory-v2/plugin-items", auth, svc.ListMemoryV2Items)
 	api.GET("/memory-v2/plugin-executions", auth, svc.ListMemoryV2PluginExecutions)
+	api.GET("/memory-v2/plugin-policies/catalog", auth, svc.ListPluginMemoryCatalog)
 	api.GET("/memory-v2/plugin-policies", auth, svc.ListMemoryV2PluginPolicies)
 	api.PUT("/memory-v2/plugin-policies/:ppid", auth, svc.SaveMemoryV2PluginPolicy)
 	api.POST("/memory-v2/chat-areas/:chatAreaID/forget", auth, svc.ForgetMemoryV2ChatArea)
@@ -145,6 +142,8 @@ func RegisterRoutes(h *server.Hertz, svc *service.Service) {
 	api.GET("/chat-areas/:id/interactions", auth, svc.ListAreaInteractions)
 	api.GET("/chat-areas/:id/interactions/:interactionID", auth, svc.GetAreaInteraction)
 	api.GET("/chat-areas/:id/archive", auth, svc.GetAreaArchive)
+	api.GET("/chat-areas/:id/evidence", auth, svc.ListAreaEvidence)
+	api.GET("/chat-areas/:id/evidence/:recordID", auth, svc.GetAreaEvidence)
 	api.POST("/chat-areas/:id/evidence/:recordID/forget", auth, svc.ForgetAreaEvidence)
 
 	// Health

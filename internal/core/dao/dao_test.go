@@ -4,10 +4,10 @@ import (
 	"context"
 	"testing"
 
-	"JuanNiang-Neo/internal/core/models"
-
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+
+	"JuanNiang-Neo/internal/core/models"
 )
 
 func testDB(t *testing.T) *gorm.DB {
@@ -25,9 +25,6 @@ func testDB(t *testing.T) *gorm.DB {
 		&models.Prompt{},
 		&models.ChatArea{},
 		&models.Session{},
-		&models.ShortTermMemory{},
-		&models.LongTermMemory{},
-		&models.LongTermMemoryItem{},
 		&models.BackgroundTask{},
 		&models.ChatRecord{},
 		&models.Plugin{},

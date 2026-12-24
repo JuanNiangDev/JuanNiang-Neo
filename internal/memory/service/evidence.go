@@ -2,7 +2,11 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"time"
+
+	"github.com/google/uuid"
 
 	"JuanNiang-Neo/internal/core/models"
 	"JuanNiang-Neo/internal/memory/modules"
@@ -14,9 +18,55 @@ func (s *Service) readWorking(ctx context.Context, area string) ([]modules.Worki
 	if err != nil || !s.conf.CheckWorkingEvidence {
 		return working, err
 	}
+	policy, err := s.dao.GetPolicy(ctx, area)
+	if err != nil {
+		return nil, err
+	}
+	if !policy.Enabled {
+		return nil, nil
+	}
+	if len(working) == 0 {
+		if restorer, ok := s.working.(interface {
+			RestoreIfEmpty(context.Context, string, []modules.WorkingMessage, time.Duration) error
+		}); ok {
+			after := time.Now().Add(-time.Duration(policy.WorkingTTLSeconds) * time.Second)
+			if policy.WorkingResetAt != nil && policy.WorkingResetAt.After(after) {
+				after = *policy.WorkingResetAt
+			}
+			records, err := s.dao.RecentWorkingEvidence(ctx, area, after, policy.WorkingWindow)
+			if err != nil {
+				return nil, err
+			}
+			for i := len(records) - 1; i >= 0; i-- {
+				record := records[i]
+				content := sanitizeWorkingContent(record.Content)
+				if content == "" {
+					continue
+				}
+				working = append(working, modules.WorkingMessage{
+					Role: record.Role, Content: content,
+					Source: record.Source, UserID: record.UserID, MessageID: record.SourceRef, CreatedAt: record.CreatedAt,
+					Metadata: modules.JSONMap{"chat_record_id": record.ID},
+				})
+			}
+			for i := range working {
+				working[i].ObservationID = observationID(working[i])
+			}
+			if err := restorer.RestoreIfEmpty(ctx, area, working, time.Duration(policy.WorkingTTLSeconds)*time.Second); err != nil {
+				return nil, err
+			}
+			working, err = s.working.List(ctx, area)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	ids := make([]int64, 0, len(working))
 	refs := make([]string, 0, len(working))
 	for _, msg := range working {
+		if policy.WorkingResetAt != nil && !msg.CreatedAt.After(*policy.WorkingResetAt) {
+			continue
+		}
 		if id := workingChatRecordID(msg); id > 0 {
 			ids = append(ids, id)
 		} else if msg.Source == models.ChatSourceUser && msg.MessageID != "" {
@@ -37,6 +87,9 @@ func (s *Service) readWorking(ctx context.Context, area string) ([]modules.Worki
 	}
 	filtered := working[:0]
 	for _, msg := range working {
+		if policy.WorkingResetAt != nil && !msg.CreatedAt.After(*policy.WorkingResetAt) {
+			continue
+		}
 		if id := workingChatRecordID(msg); id > 0 {
 			if record, exists := byID[id]; !exists || record.ForgottenAt != nil {
 				continue
@@ -69,4 +122,24 @@ func (s *Service) ForgetEvidence(ctx context.Context, recordID, actor int64, rea
 	lock.Lock()
 	defer lock.Unlock()
 	return s.dao.ForgetEvidence(ctx, recordID, actor, strings.TrimSpace(reason))
+}
+
+// observationID 使重放与实时接收使用同一幂等键；显式反馈有独立的形成观察。
+func observationID(message modules.WorkingMessage) string {
+	if message.ResponseFeedback && workingChatRecordID(message) > 0 {
+		return fmt.Sprintf("feedback:%d", workingChatRecordID(message))
+	}
+	if message.MessageID != "" && message.Source == "user" {
+		return message.Source + ":" + message.Role + ":" + message.MessageID
+	}
+	if recordID := workingChatRecordID(message); recordID > 0 {
+		return fmt.Sprintf("evidence:%d", recordID)
+	}
+	if message.MessageID != "" {
+		return message.Source + ":" + message.Role + ":" + message.MessageID
+	}
+	if message.ObservationID != "" {
+		return message.ObservationID
+	}
+	return uuid.NewString()
 }

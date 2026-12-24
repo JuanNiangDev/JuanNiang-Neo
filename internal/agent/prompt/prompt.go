@@ -151,31 +151,6 @@ func (pm *PromptManager) Invalidate() {
 	pm.mu.Unlock()
 }
 
-// BuildFullContext 构建完整上下文 (system prompts + 长期记忆 + 技能记忆)。
-// 工具感知交由 Eino ADK 的 tools 参数处理（每次模型调用自动携带工具 schema），
-// 不再拼入提示词，节省 token 且避免与 tools 参数重复。
-func (pm *PromptManager) BuildFullContext(ctx context.Context, longTermMemories []string, skillMemory string) (string, error) {
-	systemPrompt, err := pm.BuildSystemPrompt(ctx)
-	if err != nil {
-		return "", err
-	}
-
-	var parts []string
-	if systemPrompt != "" {
-		parts = append(parts, systemPrompt)
-	}
-
-	if len(longTermMemories) > 0 {
-		parts = append(parts, ReadOnlyEvidenceBlock("legacy_long_term_memory", "postgres_v1", longTermMemories))
-	}
-
-	if skillMemory != "" {
-		parts = append(parts, ReadOnlyEvidenceBlock("legacy_skill_memory", "postgres_v1", []string{skillMemory}))
-	}
-
-	return strings.Join(parts, "\n\n"), nil
-}
-
 // BuildT2ICapabilityPrompt 构建当前轮次按需加载的制图说明。
 func (pm *PromptManager) BuildT2ICapabilityPrompt() string {
 	return injectT2IStyle(T2ICapabilityPrompt)

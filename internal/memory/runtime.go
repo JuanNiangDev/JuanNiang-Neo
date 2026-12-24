@@ -12,6 +12,8 @@ import (
 	"context"
 	"fmt"
 
+	"gorm.io/gorm"
+
 	"JuanNiang-Neo/infrastructure/postgres"
 	corecache "JuanNiang-Neo/internal/core/cache"
 	"JuanNiang-Neo/internal/core/models"
@@ -19,8 +21,6 @@ import (
 	memcache "JuanNiang-Neo/internal/memory/cache"
 	"JuanNiang-Neo/internal/memory/dao"
 	"JuanNiang-Neo/internal/memory/service"
-
-	"gorm.io/gorm"
 )
 
 var log = logging.NewModule("memory-v2")
@@ -82,9 +82,6 @@ func CreateRuntime(opts ...Option) (*Runtime, error) {
 			}
 		}
 		return nil, err
-	}
-	if err := d.MigrateLegacy(context.Background()); err != nil {
-		log.Warn("Memory V2 legacy 迁移失败，将继续以空 V2 数据启动", "err", err)
 	}
 	var working service.WorkingStore
 	if o.cache != nil {

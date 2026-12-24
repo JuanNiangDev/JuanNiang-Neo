@@ -185,23 +185,23 @@ const (
 
 // MemoryIndexOutbox 可靠地把 PG 真相同步到可重建的 RAG 索引。
 type MemoryIndexOutbox struct {
-	ID           string          `gorm:"primaryKey;type:uuid"`
-	MemoryItemID string          `gorm:"type:uuid;not null;index"`
-	Operation    OutboxOperation `gorm:"not null"`
-	Namespace    string          `gorm:"not null;index"`
-	Content      string          `gorm:"type:text"`
-	Status       JobStatus       `gorm:"not null;index"`
-	Attempts     int             `gorm:"not null;default:0"`
-	AvailableAt  time.Time       `gorm:"not null;index"`
-	LeaseUntil   *time.Time      `gorm:"index"`
-	LastError    string          `gorm:"type:text"`
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ID           string          `gorm:"primaryKey;type:uuid" json:"id"`
+	MemoryItemID string          `gorm:"type:uuid;not null;index" json:"memory_item_id"`
+	Operation    OutboxOperation `gorm:"not null" json:"operation"`
+	Namespace    string          `gorm:"not null;index" json:"namespace"`
+	Content      string          `gorm:"type:text" json:"content"`
+	Status       JobStatus       `gorm:"not null;index" json:"status"`
+	Attempts     int             `gorm:"not null;default:0" json:"attempts"`
+	AvailableAt  time.Time       `gorm:"not null;index" json:"available_at"`
+	LeaseUntil   *time.Time      `gorm:"index" json:"lease_until"`
+	LastError    string          `gorm:"type:text" json:"last_error"`
+	CreatedAt    time.Time       `json:"created_at"`
+	UpdatedAt    time.Time       `json:"updated_at"`
 }
 
 func (MemoryIndexOutbox) TableName() string { return "memory_index_outbox" }
 
-// AgentPersonaItem 将管理员核心人格与 learned-style 候选分层保存。
+// AgentPersonaItem 保存经管理员管理的表达风格与自传记忆。核心人格属于 Prompt。
 type AgentPersonaItem struct {
 	ID         string         `gorm:"primaryKey;type:uuid" json:"id"`
 	Layer      string         `gorm:"not null;index" json:"layer"`
@@ -218,23 +218,24 @@ func (AgentPersonaItem) TableName() string { return "agent_persona_items" }
 
 // MemoryPolicy 保存全局默认或单 ChatArea 覆盖策略。
 type MemoryPolicy struct {
-	ID                   string    `gorm:"primaryKey;type:uuid" json:"id"`
-	ScopeKey             string    `gorm:"not null;uniqueIndex" json:"scope_key"`
-	ChatAreaID           string    `gorm:"index" json:"chat_area_id,omitempty"`
-	WorkingTTLSeconds    int64     `gorm:"not null;default:604800" json:"working_ttl_seconds"`
-	WorkingWindow        int       `gorm:"not null;default:100" json:"working_window"`
-	FormationThreshold   int       `gorm:"not null;default:20" json:"formation_threshold"`
-	IdleFormationSeconds int64     `gorm:"not null;default:120" json:"idle_formation_seconds"`
-	PluginOutput         string    `gorm:"not null;default:'working'" json:"plugin_output"`
-	PluginLongTerm       string    `gorm:"not null;default:'explicit'" json:"plugin_long_term"`
-	ShortDecayDays       int       `gorm:"not null;default:30" json:"short_decay_days"`
-	LongDecayDays        int       `gorm:"not null;default:200" json:"long_decay_days"`
-	ProtectionLine       float64   `gorm:"not null;default:0.5" json:"protection_line"`
-	DormantThreshold     float64   `gorm:"not null;default:0.1" json:"dormant_threshold"`
-	DormantGraceDays     int       `gorm:"not null;default:30" json:"dormant_grace_days"`
-	Enabled              bool      `gorm:"not null;default:true" json:"enabled"`
-	CreatedAt            time.Time `json:"created_at"`
-	UpdatedAt            time.Time `json:"updated_at"`
+	WorkingResetAt       *time.Time `json:"-"`
+	ID                   string     `gorm:"primaryKey;type:uuid" json:"id"`
+	ScopeKey             string     `gorm:"not null;uniqueIndex" json:"scope_key"`
+	ChatAreaID           string     `gorm:"index" json:"chat_area_id,omitempty"`
+	WorkingTTLSeconds    int64      `gorm:"not null;default:604800" json:"working_ttl_seconds"`
+	WorkingWindow        int        `gorm:"not null;default:100" json:"working_window"`
+	FormationThreshold   int        `gorm:"not null;default:20" json:"formation_threshold"`
+	IdleFormationSeconds int64      `gorm:"not null;default:120" json:"idle_formation_seconds"`
+	PluginOutput         string     `gorm:"not null;default:'working'" json:"plugin_output"`
+	PluginLongTerm       string     `gorm:"not null;default:'explicit'" json:"plugin_long_term"`
+	ShortDecayDays       int        `gorm:"not null;default:30" json:"short_decay_days"`
+	LongDecayDays        int        `gorm:"not null;default:200" json:"long_decay_days"`
+	ProtectionLine       float64    `gorm:"not null;default:0.5" json:"protection_line"`
+	DormantThreshold     float64    `gorm:"not null;default:0.1" json:"dormant_threshold"`
+	DormantGraceDays     int        `gorm:"not null;default:30" json:"dormant_grace_days"`
+	Enabled              bool       `gorm:"not null;default:true" json:"enabled"`
+	CreatedAt            time.Time  `json:"created_at"`
+	UpdatedAt            time.Time  `json:"updated_at"`
 }
 
 func (MemoryPolicy) TableName() string { return "memory_policies" }
@@ -345,15 +346,14 @@ type RecallBundle struct {
 // MigrationStatus 汇总 V1 导入结果与 V2 后台队列状态，供管理面判断迁移
 // 是否收敛。旧表是否存在仅表示仍可回滚，不代表迁移失败。
 type MigrationStatus struct {
-	LegacyLongTermTable     bool  `json:"legacy_long_term_table"`
-	LegacySkillTable        bool  `json:"legacy_skill_table"`
-	ImportedLegacySummaries int64 `json:"imported_legacy_summaries"`
-	ImportedStyleCandidates int64 `json:"imported_style_candidates"`
-	PendingFormation        int64 `json:"pending_formation"`
-	RunningFormation        int64 `json:"running_formation"`
-	PendingOutbox           int64 `json:"pending_outbox"`
-	RunningOutbox           int64 `json:"running_outbox"`
-	FailedOutbox            int64 `json:"failed_outbox"`
+	LastRun                 *MemoryMigrationRun `json:"last_run,omitempty"`
+	ImportedLegacySummaries int64               `json:"imported_legacy_summaries"`
+	ImportedStyleCandidates int64               `json:"imported_style_candidates"`
+	PendingFormation        int64               `json:"pending_formation"`
+	RunningFormation        int64               `json:"running_formation"`
+	PendingOutbox           int64               `json:"pending_outbox"`
+	RunningOutbox           int64               `json:"running_outbox"`
+	FailedOutbox            int64               `json:"failed_outbox"`
 }
 
 type FormationProposal struct {
@@ -369,3 +369,29 @@ type FormationProposal struct {
 	Importance    float64     `json:"importance"`
 	TTLSeconds    int64       `json:"ttl_seconds,omitempty"`
 }
+
+// MemoryMigrationRecord 保存来源去重与配置转换结果，旧表保持只读。
+type MemoryMigrationRecord struct {
+	SourceKey string    `gorm:"primaryKey" json:"source_key"`
+	TargetID  string    `json:"target_id"`
+	Outcome   string    `json:"outcome"`
+	Reason    string    `json:"reason,omitempty"`
+	Metadata  JSONMap   `gorm:"type:jsonb" json:"metadata,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func (MemoryMigrationRecord) TableName() string { return "memory_migration_records" }
+
+// MemoryMigrationRun 保存 CLI 迁移的可观测结果。
+type MemoryMigrationRun struct {
+	ID         string     `gorm:"primaryKey;type:uuid" json:"id"`
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	Status     string     `json:"status"`
+	Added      int        `json:"added"`
+	Reused     int        `json:"reused"`
+	Skipped    int        `json:"skipped"`
+	Failed     int        `json:"failed"`
+}
+
+func (MemoryMigrationRun) TableName() string { return "memory_migration_runs" }

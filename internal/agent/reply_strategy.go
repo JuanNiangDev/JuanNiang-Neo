@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"JuanNiang-Neo/internal/adapter"
 	agentprompt "JuanNiang-Neo/internal/agent/prompt"
 	"JuanNiang-Neo/internal/agent/provider"
@@ -17,8 +19,6 @@ import (
 	memorymodules "JuanNiang-Neo/internal/memory/modules"
 	"JuanNiang-Neo/internal/metrics"
 	"JuanNiang-Neo/internal/otelx"
-
-	"go.opentelemetry.io/otel/attribute"
 )
 
 // RelevanceCheckResult 相关性检查结果。
@@ -449,10 +449,10 @@ func (h *HagoCenter) fetchImageBytes(ctx context.Context, rawURL string, seg ada
 // getRecentMessages 获取 ChatArea 中最近 N 条消息（不含当前消息）。
 // 同时用于相关性检查和 Agent 工具。
 func (h *HagoCenter) getRecentMessages(ctx context.Context, chatAreaID string, limit int) ([]string, error) {
-	if h.Memory == nil {
+	if h.MemoryV2 == nil {
 		return nil, nil
 	}
-	stMsgs, err := h.Memory.GetShortTermMessages(ctx, chatAreaID)
+	stMsgs, err := h.MemoryV2.Service.RecentWorking(ctx, chatAreaID)
 	if err != nil {
 		return nil, err
 	}

@@ -1,9 +1,10 @@
 package dto
 
 import (
+	"encoding/json"
+
 	"JuanNiang-Neo/internal/core/models"
 	"JuanNiang-Neo/internal/logging"
-	"encoding/json"
 )
 
 func RawProviderList2Resp(raw []models.Provider) []ProviderResp {
@@ -123,6 +124,10 @@ func RawSkillList2Resp(raw []models.Skill) []SkillResp {
 }
 
 func RawPrompt2Resp(raw *models.Prompt) PromptResp {
+	source := raw.Source
+	if raw.IsSystem {
+		source = "system"
+	}
 	return PromptResp{
 		ID:        raw.ID,
 		Name:      raw.Name,
@@ -130,6 +135,8 @@ func RawPrompt2Resp(raw *models.Prompt) PromptResp {
 		Type:      raw.Type,
 		IsActive:  raw.IsActive,
 		IsSystem:  raw.IsSystem,
+		UpdatedAt: raw.UpdatedAt,
+		Source:    source,
 		CreatedAt: raw.CreatedAt,
 	}
 }
@@ -324,27 +331,6 @@ func RawChatRecordList2Resp(raw []models.ChatRecord) []ChatRecordResp {
 		res[i] = RawChatRecord2Resp(&item)
 	}
 	return res
-}
-
-func RawShortTermMemory2Resp(raw *models.ShortTermMemory) ShortTermMemoryResp {
-	return ShortTermMemoryResp{
-		ID:          raw.ID,
-		ChatAreaID:  raw.ChatAreaID,
-		WindowSize:  raw.WindowSize,
-		AutoCompact: raw.AutoCompact,
-		CreatedAt:   raw.CreatedAt,
-	}
-}
-
-func RawLongTermMemory2Resp(raw *models.LongTermMemory) LongTermMemoryResp {
-	return LongTermMemoryResp{
-		ID:             raw.ID,
-		ChatAreaID:     raw.ChatAreaID,
-		HotAreaSize:    raw.HotAreaSize,
-		HotMemoryTTL:   raw.HotMemoryTTL,
-		GCIntervalDays: raw.GCIntervalDays,
-		CreatedAt:      raw.CreatedAt,
-	}
 }
 
 func RawT2IConfig2Resp(raw *models.T2IConfig, healthy bool) T2IConfigResp {

@@ -6,16 +6,16 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/cloudwego/hertz/pkg/app"
+	"github.com/cloudwego/hertz/pkg/protocol/consts"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+
 	"JuanNiang-Neo/internal/api/dto"
 	"JuanNiang-Neo/internal/chatarea"
 	audit "JuanNiang-Neo/internal/chatarea/modules"
 	"JuanNiang-Neo/internal/core/models"
 	memoryv2 "JuanNiang-Neo/internal/memory"
-
-	"github.com/cloudwego/hertz/pkg/app"
-	"github.com/cloudwego/hertz/pkg/protocol/consts"
-	"github.com/google/uuid"
-	"gorm.io/gorm"
 )
 
 var areaNotFound = dto.Response{Status: 40057, Info: "聊天区域或记录不存在"}
@@ -228,4 +228,58 @@ func (s *Service) forgetEvidence(ctx context.Context, c *app.RequestContext, id 
 		revoked, err = memoryv2.ForgetEvidence(ctx, s.DAO.DB, id, 0, reason)
 	}
 	areaResponse(c, map[string]any{"revoked_sources": revoked}, err)
+}
+
+// ListAreaEvidence 返回当前区域的全部原文证据。
+func (s *Service) ListAreaEvidence(ctx context.Context, c *app.RequestContext) {
+	area := s.areaRequest(ctx, c)
+	if area == nil {
+		return
+	}
+	limit, offset, ok := areaPage(c)
+	if !ok {
+		return
+	}
+	from, ok := areaTime(c, "from")
+	if !ok {
+		return
+	}
+	through, ok := areaTime(c, "through")
+	if !ok {
+		return
+	}
+	if !from.IsZero() && !through.IsZero() && !from.Before(through) {
+		areaBadRequest(c, "from 须早于 through")
+		return
+	}
+	source, status := string(c.Query("source")), string(c.Query("status"))
+	switch source {
+	case "", "user", "agent", "plugin", "groupmgr", "legacy":
+	default:
+		areaBadRequest(c, "无效证据来源")
+		return
+	}
+	switch status {
+	case "", "visible", "revoked":
+	default:
+		areaBadRequest(c, "无效证据状态")
+		return
+	}
+	rows, total, err := s.ChatAreas.Evidence(ctx, area.ID, audit.EvidenceFilter{Source: source, Status: status, From: from, Through: through, Limit: limit, Offset: offset})
+	areaResponse(c, map[string]any{"list": rows, "total": total}, err)
+}
+
+// GetAreaEvidence 返回区域限定的单条脱敏证据。
+func (s *Service) GetAreaEvidence(ctx context.Context, c *app.RequestContext) {
+	area := s.areaRequest(ctx, c)
+	if area == nil {
+		return
+	}
+	id, err := strconv.ParseInt(c.Param("recordID"), 10, 64)
+	if err != nil || id < 1 {
+		areaBadRequest(c, "无效证据 ID")
+		return
+	}
+	view, err := s.ChatAreas.EvidenceByID(ctx, area.ID, id)
+	areaResponse(c, view, err)
 }

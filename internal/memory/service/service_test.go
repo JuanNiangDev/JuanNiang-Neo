@@ -9,13 +9,13 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+
 	coredao "JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/models"
 	memdao "JuanNiang-Neo/internal/memory/dao"
 	"JuanNiang-Neo/internal/memory/modules"
-
-	"gorm.io/driver/sqlite"
-	"gorm.io/gorm"
 )
 
 type captureWorkingStore struct {
@@ -300,7 +300,7 @@ func TestRecallConsumerWhitelistsCannotBeExpanded(t *testing.T) {
 	svc, _ := newTestService(t)
 	ctx := context.Background()
 	if err := svc.ManagePersona(ctx, true, modules.AgentPersonaItem{
-		Layer: "core", Content: "全局人格不得进入分类器", Status: modules.StatusActive,
+		Layer: "learned_style", Content: "全局表达风格不得进入分类器", Status: modules.StatusActive,
 	}); err != nil {
 		t.Fatal(err)
 	}

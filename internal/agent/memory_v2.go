@@ -194,7 +194,7 @@ func (h *HagoCenter) persistIncomingMemoryV2(ctx context.Context, msg *adapter.M
 }
 
 func (h *HagoCenter) memoryV2ConsumerContext(ctx context.Context, areaID, query string, consumer modules.Consumer, budget int, participantUserIDs ...int64) string {
-	if h.MemoryV2 == nil || areaID == "" || (!h.memoryV2Active(areaID) && !h.memoryRollout.shadow) {
+	if h.MemoryV2 == nil || areaID == "" || !h.memoryV2Active(areaID) {
 		return ""
 	}
 	bundle, err := h.MemoryV2.Service.Recall(ctx, modules.RecallRequest{
@@ -204,10 +204,7 @@ func (h *HagoCenter) memoryV2ConsumerContext(ctx context.Context, areaID, query 
 	if err != nil {
 		return ""
 	}
-	if !h.memoryV2Active(areaID) {
-		log.Info("Memory V2 consumer shadow recall", "area_id", areaID, "consumer", consumer, "items", len(bundle.Items), "working", len(bundle.Working))
-		return ""
-	}
+
 	var b strings.Builder
 	for _, item := range bundle.Items {
 		fmt.Fprintf(&b, "- [%s] %s\n", item.Kind, item.Content)
@@ -221,4 +218,13 @@ func (h *HagoCenter) memoryV2ConsumerContext(ctx context.Context, areaID, query 
 // ModerationMemoryContext 返回违禁 LLM 可见的最小只读记忆集合。
 func (h *HagoCenter) ModerationMemoryContext(ctx context.Context, areaID, query string) string {
 	return h.memoryV2ConsumerContext(ctx, areaID, query, modules.ConsumerModeration, 500)
+}
+
+// memoryV2Active 检查运行时是否已就绪；区域策略由 Memory Service 校验。
+func (h *HagoCenter) memoryV2Active(areaID string) bool {
+	return h != nil && h.MemoryV2 != nil && areaID != ""
+}
+
+func (h *HagoCenter) memoryV2Observe(areaID string) bool {
+	return h.memoryV2Active(areaID)
 }

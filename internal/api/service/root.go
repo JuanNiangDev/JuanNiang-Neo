@@ -17,7 +17,6 @@ import (
 	"JuanNiang-Neo/internal/agent/groupmgr"
 	"JuanNiang-Neo/internal/agent/joinreview"
 	"JuanNiang-Neo/internal/agent/mcp"
-	"JuanNiang-Neo/internal/agent/memory"
 	"JuanNiang-Neo/internal/agent/prompt"
 	"JuanNiang-Neo/internal/agent/provider"
 	"JuanNiang-Neo/internal/agent/session"
@@ -39,7 +38,6 @@ type Service struct {
 	PluginEngine   *pluggin.PluginEngine
 	ProviderGroup  *provider.ProviderGroup
 	MCPGroup       *mcp.MCPGroup
-	MemoryGroup    *memory.MemoryGroup
 	MemoryV2       *memoryv2.Runtime
 	ChatAreas      *chatarea.Service
 	SessionMgr     *session.SessionManager

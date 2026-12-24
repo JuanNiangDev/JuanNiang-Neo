@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/cloudwego/hertz/pkg/app/server"
 
 	"JuanNiang-Neo/infrastructure/postgres"
 	"JuanNiang-Neo/infrastructure/rag"
@@ -41,12 +44,11 @@ import (
 	"JuanNiang-Neo/internal/core/imgstore"
 	"JuanNiang-Neo/internal/core/models"
 	"JuanNiang-Neo/internal/logging"
+	"JuanNiang-Neo/internal/memory/migration"
 	"JuanNiang-Neo/internal/metrics"
 	"JuanNiang-Neo/internal/otelx"
 	"JuanNiang-Neo/internal/pluggin"
 	"JuanNiang-Neo/internal/web"
-
-	"github.com/cloudwego/hertz/pkg/app/server"
 )
 
 var log = logging.NewModule("main")
@@ -59,7 +61,13 @@ func main() {
 	debug := flag.Bool("debug", false, "启用 debug 模式：pprof + 详细日志")
 	pprofAddr := flag.String("pprof-addr", ":6060", "pprof HTTP 监听地址（仅 debug 模式有效）")
 	devConfigPath := flag.String("dev-config", "dev.yaml", "开发配置文件路径（不存在则静默跳过）")
+	migrateMemory := flag.Bool("migrate-memory-v2", false, "将旧记忆配置、历史记忆与核心人格迁移到 V2 后退出")
+	dryRun := flag.Bool("dry-run", false, "仅预览 --migrate-memory-v2 转换结果")
 	flag.Parse()
+	if *dryRun && !*migrateMemory {
+		fmt.Fprintln(os.Stderr, "--dry-run 需要与 --migrate-memory-v2 一起使用")
+		os.Exit(2)
+	}
 
 	// ---------- 加载 dev.yaml ----------
 	devCfg := loadDevConfig(*devConfigPath)
@@ -138,6 +146,22 @@ func main() {
 	if err != nil {
 		log.Error("Postgres 连接失败", "err", err)
 		os.Exit(1)
+	}
+	if *migrateMemory {
+		report, migrateErr := migration.Run(ctx, db, *dryRun)
+		encoder := json.NewEncoder(os.Stdout)
+		encoder.SetIndent("", "  ")
+		if err := encoder.Encode(report); err != nil {
+			log.Error("输出迁移报告失败", "err", err)
+		}
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+		if migrateErr != nil {
+			log.Error("记忆迁移失败", "err", migrateErr)
+			os.Exit(1)
+		}
+		return
 	}
 	log.Info("Postgres 已连接")
 
@@ -359,7 +383,6 @@ func main() {
 	svc.StoreClient = pluggin.NewStoreClient("data")
 	svc.ProviderGroup = hago.Providers
 	svc.MCPGroup = hago.MCP
-	svc.MemoryGroup = hago.Memory
 	svc.MemoryV2 = hago.MemoryV2
 	svc.ChatAreas = areaRuntime.Service
 	svc.SessionMgr = hago.Session
@@ -375,7 +398,6 @@ func main() {
 	svc.OnUpdateSandbox = func(client *sandboxcaller.Client) { hago.SandboxClient = client }
 	svc.OnUpdateRAG = func(client *ragcaller.Client) {
 		hago.RAGClient.Store(client)
-		hago.Memory.SetRAGClient(client) // 同步记忆双写客户端
 	}
 	svc.OnRebuildAgent = func() { hago.RebuildEinoAgent(ctx) }
 	svc.OnUpdateToolAdminOnly = func() error { return hago.RefreshToolAdminOnly(ctx) }
@@ -414,8 +436,8 @@ func main() {
 			if ids, err := coreInst.DAO.Knowledge.ListAllIDs(ictx); err == nil {
 				m["knowledge_items"] = float64(len(ids))
 			}
-			if ids, err := coreInst.DAO.LongTermMemItem.ListAllIDs(ictx); err == nil {
-				m["memory_items"] = float64(len(ids))
+			if n, err := hago.MemoryV2.Service.CountMemory(ictx); err == nil {
+				m["memory_items"] = float64(n)
 			}
 			if n, err := coreInst.DAO.ChatArea.Count(ictx); err == nil {
 				m["chat_areas"] = float64(n)
@@ -798,9 +820,6 @@ func loadRAGFromDB(ctx context.Context, svc *service.Service, daos *dao.Bundle, 
 	}
 	svc.RAGClient = client
 	hago.RAGClient.Store(client)
-	// 同步记忆双写客户端：启动路径不走 OnUpdateRAG 回调，必须在此注入
-	// （否则 Compact 双写记忆向量在启动加载 RAG 配置后永久失效）。
-	hago.Memory.SetRAGClient(client)
 	log.Info("RAG 客户端已就绪", "base_url", cfg.BaseURL)
 }
 

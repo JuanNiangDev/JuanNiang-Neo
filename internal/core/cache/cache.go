@@ -3,7 +3,6 @@ package cache
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -123,51 +122,21 @@ func (c *Cache) LLen(ctx context.Context, key string) (int64, error) {
 	return c.client.LLen(ctx, c.key(key)).Result()
 }
 
-// RPushIfMsgIDAbsent 原子地"检查 msg_id 是否已存在 → 不存在则 RPUSH + LTRIM"。
-// 用 Lua 脚本保证三步原子，避免并发 goroutine 之间的 TOCTOU 竞态
-// （两个 goroutine 同时 LRange 发现没有 → 同时 RPush → 短期记忆里出现两条相同 MsgID）。
-// 返回 true 表示已写入；false 表示因 MsgID 已存在而跳过（assistant 回复无 MsgID 时永远 true）。
-//
-// 入参：
-//   - key: 业务 key（不含 prefix，函数内部补全）
-//   - msgJSON: 已序列化的 ChatMessage JSON 字符串（与 RPush 序列化结果一致）
-//   - msgID: 幂等键，空串表示不做幂等检查（assistant 回复走此路径）
-//   - windowSize: 滑动窗口大小，<=0 表示不截断
-func (c *Cache) RPushIfMsgIDAbsent(ctx context.Context, key, msgJSON, msgID string, windowSize int64) (bool, error) {
-	res, err := rPushIfAbsentScript.Run(ctx, c.client, []string{c.key(key)}, msgJSON, msgID, windowSize).Result()
-	if err != nil {
-		return false, err
-	}
-	n, ok := res.(int64)
-	if !ok {
-		return false, fmt.Errorf("rPushIfAbsentScript: unexpected result type %T", res)
-	}
-	return n == 1, nil
+// AppendWorking 原子去重、追加、裁剪并设置工作窗口 TTL。
+func (c *Cache) AppendWorking(ctx context.Context, key, encoded, observationID string, window int, ttl time.Duration) error {
+	return appendWorkingScript.Run(ctx, c.client, []string{c.key(key)}, encoded, observationID, window, ttl.Milliseconds()).Err()
 }
 
-// rPushIfAbsentScript 原子幂等追加脚本。返回 1=已写入，0=MsgID 已存在跳过。
-// 用 cjson.decode 解析每条消息的 msg_id 字段做精确比较（而非字符串子串匹配，
-// 避免 MsgID 恰好是某条消息 content 子串的误判）。
-var rPushIfAbsentScript = redis.NewScript(`
-local key = KEYS[1]
-local msgJSON = ARGV[1]
-local msgID = ARGV[2]
-local windowSize = tonumber(ARGV[3])
-
-if msgID ~= "" then
-	local msgs = redis.call('LRANGE', key, 0, -1)
-	for _, m in ipairs(msgs) do
-		local ok, decoded = pcall(cjson.decode, m)
-		if ok and type(decoded) == "table" and decoded.msg_id == msgID then
-			return 0
-		end
-	end
+var appendWorkingScript = redis.NewScript(`
+if ARGV[2] ~= "" then
+  for _, message in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
+    local ok, value = pcall(cjson.decode, message)
+    if ok and type(value) == "table" and value.observation_id == ARGV[2] then return 0 end
+  end
 end
-
-redis.call('RPUSH', key, msgJSON)
-if windowSize > 0 then
-	redis.call('LTRIM', key, -windowSize, -1)
-end
+redis.call('RPUSH', KEYS[1], ARGV[1])
+redis.call('LTRIM', KEYS[1], -tonumber(ARGV[3]), -1)
+redis.call('PEXPIRE', KEYS[1], ARGV[4])
 return 1
 `)
 
@@ -213,4 +182,22 @@ func (c *Cache) HGetAll(ctx context.Context, key string) (map[string]string, err
 
 func (c *Cache) HDel(ctx context.Context, key string, fields ...string) error {
 	return c.client.HDel(ctx, c.key(key), fields...).Err()
+}
+
+// RestoreListIfEmpty 仅在列表为空时原子恢复窗口，避免覆盖并发到达的新消息。
+func (c *Cache) RestoreListIfEmpty(ctx context.Context, key string, values []string, ttl time.Duration) error {
+	if len(values) == 0 {
+		return nil
+	}
+	args := make([]any, 0, len(values)+1)
+	args = append(args, int64(ttl.Seconds()))
+	for _, value := range values {
+		args = append(args, value)
+	}
+	return c.client.Eval(ctx, `
+ if redis.call('LLEN', KEYS[1]) > 0 then return 0 end
+ for i=2,#ARGV do redis.call('RPUSH', KEYS[1], ARGV[i]) end
+ redis.call('EXPIRE', KEYS[1], ARGV[1])
+ return 1
+ `, []string{c.key(key)}, args...).Err()
 }

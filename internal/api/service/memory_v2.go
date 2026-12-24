@@ -4,11 +4,11 @@ import (
 	"context"
 	"strconv"
 
-	"JuanNiang-Neo/internal/api/dto"
-	"JuanNiang-Neo/internal/memory/modules"
-
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
+
+	"JuanNiang-Neo/internal/api/dto"
+	"JuanNiang-Neo/internal/memory/modules"
 )
 
 func (s *Service) memoryV2Unavailable(c *app.RequestContext) bool {
@@ -219,6 +219,8 @@ func (s *Service) SaveMemoryV2Persona(ctx context.Context, c *app.RequestContext
 		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.BindJSONErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
 		return
 	}
+	item.ID = ""
+	item.Source = "admin"
 	if err := s.MemoryV2.Service.ManagePersona(ctx, true, item); err != nil {
 		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.BindJSONErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
 		return
@@ -313,4 +315,68 @@ func (s *Service) RetryMemoryV2Outbox(ctx context.Context, c *app.RequestContext
 		return
 	}
 	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, map[string]string{"status": "queued"}))
+}
+
+// GetMemoryV2Persona 返回可编辑的表达风格或自传记忆。
+func (s *Service) GetMemoryV2Persona(ctx context.Context, c *app.RequestContext) {
+	if s.memoryV2Unavailable(c) {
+		return
+	}
+	item, err := s.MemoryV2.Service.GetPersona(ctx, c.Param("id"))
+	areaResponse(c, item, err)
+}
+
+// UpdateMemoryV2Persona 修改已有条目的内容和状态，保留原始来源。
+func (s *Service) UpdateMemoryV2Persona(ctx context.Context, c *app.RequestContext) {
+	if s.memoryV2Unavailable(c) {
+		return
+	}
+	existing, err := s.MemoryV2.Service.GetPersona(ctx, c.Param("id"))
+	if err != nil {
+		areaResponse(c, nil, err)
+		return
+	}
+	var input struct {
+		Content    string               `json:"content"`
+		Status     modules.MemoryStatus `json:"status"`
+		Confidence float64              `json:"confidence"`
+	}
+	if err := c.BindJSON(&input); err != nil {
+		areaBadRequest(c, "无效的人格条目")
+		return
+	}
+	existing.Content, existing.Status, existing.Confidence = input.Content, input.Status, input.Confidence
+	areaResponse(c, nil, s.MemoryV2.Service.ManagePersona(ctx, true, *existing))
+}
+
+// ToggleMemoryV2Persona 审核激活或停用表达风格与自传。
+func (s *Service) ToggleMemoryV2Persona(ctx context.Context, c *app.RequestContext) {
+	if s.memoryV2Unavailable(c) {
+		return
+	}
+	item, err := s.MemoryV2.Service.GetPersona(ctx, c.Param("id"))
+	if err != nil {
+		areaResponse(c, nil, err)
+		return
+	}
+	var input struct {
+		Active bool `json:"is_active"`
+	}
+	if err := c.BindJSON(&input); err != nil {
+		areaBadRequest(c, "无效的启停状态")
+		return
+	}
+	item.Status = modules.StatusDisabled
+	if input.Active {
+		item.Status = modules.StatusActive
+	}
+	areaResponse(c, nil, s.MemoryV2.Service.ManagePersona(ctx, true, *item))
+}
+
+// DeleteMemoryV2Persona 软删除人格记忆条目。
+func (s *Service) DeleteMemoryV2Persona(ctx context.Context, c *app.RequestContext) {
+	if s.memoryV2Unavailable(c) {
+		return
+	}
+	areaResponse(c, nil, s.MemoryV2.Service.DeletePersona(ctx, c.Param("id")))
 }

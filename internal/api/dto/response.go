@@ -1,9 +1,10 @@
 package dto
 
 import (
+	"time"
+
 	"JuanNiang-Neo/internal/adapter"
 	"JuanNiang-Neo/internal/core/models"
-	"time"
 )
 
 var (
@@ -32,7 +33,6 @@ var (
 	PluginNotExist          = Response{Status: 40021, Info: "Plugin 不存在"}
 	PluginLoadFail          = Response{Status: 40022, Info: "插件加载失败"}
 	ChatAreaNotFound        = Response{Status: 40023, Info: "ChatArea 不存在"}
-	MemoryConfigNotFound    = Response{Status: 40024, Info: "Memory 配置不存在"}
 	AdapterConfigNotFound   = Response{Status: 40025, Info: "adapter 配置不存在"}
 	T2IConfigNotFound       = Response{Status: 40026, Info: "T2I 配置不存在"}
 	SandboxConfigNotFound   = Response{Status: 40027, Info: "Sandbox 配置不存在"}
@@ -182,6 +182,8 @@ type PromptResp struct {
 	IsActive  bool              `json:"is_active"`
 	IsSystem  bool              `json:"is_system"`
 	CreatedAt time.Time         `json:"created_at"`
+	UpdatedAt time.Time         `json:"updated_at"`
+	Source    string            `json:"source"`
 }
 
 type ToolConfigResp struct {
@@ -236,23 +238,6 @@ type SessionResp struct {
 	TokenUsage int64          `json:"token_usage"`
 	MetaData   models.JSONMap `json:"meta_data"`
 	CreatedAt  time.Time      `json:"created_at"`
-}
-
-type ShortTermMemoryResp struct {
-	ID          string    `json:"id"`
-	ChatAreaID  string    `json:"chat_area_id"`
-	WindowSize  int       `json:"window_size"`
-	AutoCompact bool      `json:"auto_compact"`
-	CreatedAt   time.Time `json:"created_at"`
-}
-
-type LongTermMemoryResp struct {
-	ID             string    `json:"id"`
-	ChatAreaID     string    `json:"chat_area_id"`
-	HotAreaSize    int       `json:"hot_area_size"`
-	HotMemoryTTL   int       `json:"hot_memory_ttl"`
-	GCIntervalDays int       `json:"gc_interval_days"` // 记忆 GC 周期（天），默认 7
-	CreatedAt      time.Time `json:"created_at"`
 }
 
 type ChatAreaResp struct {

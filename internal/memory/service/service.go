@@ -15,10 +15,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"JuanNiang-Neo/internal/chatarea"
 	"JuanNiang-Neo/internal/memory/dao"
 	"JuanNiang-Neo/internal/memory/modules"
-
-	"github.com/google/uuid"
 )
 
 var (
@@ -157,7 +156,13 @@ func (s *Service) ObserveTurn(ctx context.Context, req modules.ObserveTurnReques
 	if s.working == nil {
 		return nil
 	}
-	req.Message.ObservationID = uuid.NewString()
+	if s.conf.CheckWorkingEvidence {
+		if _, err := s.readWorking(ctx, req.ChatAreaID); err != nil {
+			return err
+		}
+	}
+	req.Message.ObservationID = observationID(req.Message)
+
 	if err := s.working.Append(ctx, req.ChatAreaID, req.Message, policy.WorkingWindow, time.Duration(policy.WorkingTTLSeconds)*time.Second); err != nil {
 		return fmt.Errorf("observe turn -> append working: %w", err)
 	}
@@ -324,7 +329,7 @@ func (s *Service) ManagePersona(ctx context.Context, isAdmin bool, item modules.
 	if !isAdmin {
 		return ErrPermission
 	}
-	if item.Layer != "core" && item.Layer != "learned_style" && item.Layer != "autobiographical" {
+	if item.Layer != "learned_style" && item.Layer != "autobiographical" {
 		return ErrInvalidProposal
 	}
 	item.Content = strings.TrimSpace(item.Content)
@@ -332,7 +337,7 @@ func (s *Service) ManagePersona(ctx context.Context, isAdmin bool, item modules.
 		return ErrInvalidProposal
 	}
 	if item.Status == "" {
-		item.Status = modules.StatusActive
+		item.Status = modules.StatusCandidate
 	}
 	if item.Status != modules.StatusCandidate && item.Status != modules.StatusActive && item.Status != modules.StatusDisabled {
 		return ErrInvalidProposal
@@ -367,7 +372,7 @@ func (s *Service) Recall(ctx context.Context, req modules.RecallRequest) (module
 	wantStrategies := policy.Enabled && req.Consumer == modules.ConsumerAgent && req.CurrentUserID != 0 && slices.Contains(kinds, modules.KindResponseStrategy)
 	kinds = slices.DeleteFunc(kinds, func(kind modules.MemoryKind) bool { return kind == modules.KindResponseStrategy })
 	subjectUserIDs := recallSubjectUserIDs(req)
-	allowDurable := len(kinds) > 0
+	allowDurable := policy.Enabled && len(kinds) > 0
 	type result struct {
 		name  string
 		items []modules.MemoryItem
@@ -481,7 +486,7 @@ collect:
 			personas = nil
 		}
 		for _, p := range personas {
-			if p.Layer != "core" && p.Layer != "learned_style" && p.Layer != "autobiographical" {
+			if p.Layer != "learned_style" && p.Layer != "autobiographical" {
 				continue
 			}
 			entry := modules.RecallEntry{ID: p.ID, Kind: modules.KindFact, Content: p.Content, Source: "persona:" + p.Layer, Confidence: p.Confidence, Importance: 1}
@@ -503,7 +508,7 @@ collect:
 				break
 			}
 		}
-		if state, err := s.dao.GetWorkingState(ctx, req.ChatAreaID); err == nil && state != nil && strings.TrimSpace(state.Summary) != "" {
+		if state, err := s.dao.GetWorkingState(ctx, req.ChatAreaID); policy.Enabled && err == nil && state != nil && strings.TrimSpace(state.Summary) != "" {
 			entry := modules.RecallEntry{
 				ID: state.ID, Kind: modules.KindLegacySummary, Content: strings.TrimSpace(state.Summary),
 				Source: "working_summary", Confidence: 0.7, Importance: 0.7,
@@ -528,7 +533,7 @@ collect:
 	if len(selectedIDs) > 0 {
 		_ = s.dao.TouchMemory(context.Background(), selectedIDs)
 	}
-	if s.working != nil {
+	if policy.Enabled && s.working != nil {
 		if working, err := s.readWorking(ctx, req.ChatAreaID); err == nil {
 			for i := len(working) - 1; i >= 0; i-- {
 				m := working[i]
@@ -814,16 +819,21 @@ func (s *Service) ListPersona(ctx context.Context) ([]modules.AgentPersonaItem, 
 	return s.dao.ListAllPersona(ctx)
 }
 
+// ForgetChatArea 串行化区域形成与遗忘，先保存持久化边界再清理可丢失窗口。
 func (s *Service) ForgetChatArea(ctx context.Context, chatAreaID string) error {
 	if chatAreaID == "" {
 		return ErrInvalidScope
 	}
+	lock := s.formationAreaLock(chatAreaID)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := s.dao.ForgetChatArea(ctx, chatAreaID); err != nil {
+		return err
+	}
 	if s.working != nil {
-		// Redis 是可丢失工作记忆；清理失败不能阻止 Postgres 事实遗忘。
-		// 残留窗口会按 TTL 自动过期，且 durable recall 已不再返回该 ChatArea 条目。
 		_ = s.working.Clear(ctx, chatAreaID)
 	}
-	return s.dao.ForgetChatArea(ctx, chatAreaID)
+	return nil
 }
 
 func (s *Service) QueueNamespaceRebuild(ctx context.Context, chatAreaID string) error {
@@ -1166,7 +1176,7 @@ func workingChatRecordID(message modules.WorkingMessage) int64 {
 
 func sanitizeWorkingContent(s string) string {
 	s = strings.TrimSpace(s)
-	if strings.HasPrefix(s, "base64://") || len(s) > 8000 {
+	if strings.HasPrefix(s, "base64://") || len(s) > 8000 || isSensitive(s) {
 		return ""
 	}
 	return s
@@ -1193,6 +1203,9 @@ var sensitivePatterns = []*regexp.Regexp{
 }
 
 func isSensitive(s string) bool {
+	if chatarea.SensitiveText(s) {
+		return true
+	}
 	for _, re := range sensitivePatterns {
 		if re.MatchString(s) {
 			return true

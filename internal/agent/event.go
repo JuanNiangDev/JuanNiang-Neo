@@ -11,10 +11,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cloudwego/eino/adk"
+	einoschema "github.com/cloudwego/eino/schema"
+	"go.opentelemetry.io/otel/attribute"
+
 	"JuanNiang-Neo/internal/adapter"
 	"JuanNiang-Neo/internal/agent/groupmgr"
-	"JuanNiang-Neo/internal/agent/memory/longterm"
-	"JuanNiang-Neo/internal/agent/memory/shortterm"
 	agentprompt "JuanNiang-Neo/internal/agent/prompt"
 	"JuanNiang-Neo/internal/agent/provider"
 	"JuanNiang-Neo/internal/agent/stats"
@@ -24,10 +26,6 @@ import (
 	memorymodules "JuanNiang-Neo/internal/memory/modules"
 	"JuanNiang-Neo/internal/metrics"
 	"JuanNiang-Neo/internal/otelx"
-
-	"github.com/cloudwego/eino/adk"
-	einoschema "github.com/cloudwego/eino/schema"
-	"go.opentelemetry.io/otel/attribute"
 )
 
 // SilenceToken 是 LLM 在不回复时输出的固定标记。
@@ -533,36 +531,6 @@ func (h *HagoCenter) filterBlockedEvents(ctx context.Context, events []adapter.E
 	return kept
 }
 
-// memoryRecall 长期记忆对话召回（降级链：RAG 向量语义 → pg_trgm gram → 最近条目）。
-// RAG 路径由 tryMemoryRAGRecall 承担（未配置/失败返回 false），
-// 其余走 MemoryGroup.RecallLongTermMemory（内部含 gram 空回退最近）。
-func (h *HagoCenter) memoryRecall(ctx context.Context, areaID, msg string, limit int) ([]string, error) {
-	if h.Memory == nil {
-		return nil, nil
-	}
-	if query, _ := longterm.RecallTerms(msg); query != "" {
-		if items, ok := h.tryMemoryRAGRecall(ctx, areaID, query); ok {
-			if h.memoryRollout.shadow && !h.memoryV2Active(areaID) {
-				h.shadowMemoryRecall(ctx, areaID, msg, items)
-			}
-			return items, nil
-		}
-	}
-	items, err := h.Memory.RecallLongTermMemory(ctx, areaID, msg, limit)
-	if err == nil {
-		if len(items) > 0 {
-			// 检索追踪日志：方式=pg_trgm/最近（RAG 未命中或不可用，已在上游打 RAG 降级日志）
-			log.Info("记忆检索: 方式=pg_trgm/最近", "query", headText(msg, 20), "hits", len(items), "top", headText(items[0], 20))
-		} else {
-			log.Info("记忆检索: 方式=pg_trgm/最近", "query", headText(msg, 20), "hits", 0, "top", "")
-		}
-	}
-	if h.memoryRollout.shadow && !h.memoryV2Active(areaID) {
-		h.shadowMemoryRecall(ctx, areaID, msg, items)
-	}
-	return items, err
-}
-
 // writeBatchToMemory 批次级记忆屏障：把整批用户消息（黑名单过滤后、带发言人标识）
 // 一次性写入短期记忆（幂等去重），取代原 handleMessage 内逐组分散写入。
 // 同批并发组读到的记忆一致，避免"另一 Agent 不知情 / 重复消费"；
@@ -575,21 +543,7 @@ func (h *HagoCenter) writeBatchToMemory(ctx context.Context, events []adapter.Ev
 		}
 		if mu := memoryMsg(ev.Message); mu != "" {
 			batchMsgs = append(batchMsgs, mu)
-			if h.Memory != nil && h.legacyMemoryWritesEnabled() && !chatarea.SensitiveText(ev.Message.RawMessage) {
-				// 幂等去重键：仅真实 OneBot11 消息（message_id≠0）携带；
-				// 无 ID 的事件（cronjob/webhook 注入）不去重，避免误吞不同消息
-				msgID := ""
-				if ev.Message.MessageID != 0 {
-					msgID = strconv.FormatInt(ev.Message.MessageID, 10)
-				}
-				if err := h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{
-					Role:    "user",
-					Content: mu,
-					MsgID:   msgID,
-				}, !h.memoryV2Active(chatArea.ID)); err != nil {
-					log.Warn("批次消息写入短期记忆失败", "area_id", chatArea.ID, "err", err)
-				}
-			}
+
 		}
 	}
 	return batchMsgs
@@ -980,18 +934,7 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 	}
 
 	// ---------- 构建系统指令（单一 Context Composer） ----------
-	var longTermMems []string
-	if h.Memory != nil && !h.memoryV2Active(chatArea.ID) {
-		// 记忆召回：RAG 向量语义检索首选 → 降级 pg_trgm gram 召回 → 最近条目；
-		// LTM_RECALL_MODE=recent 可整体关闭语义/向量路径
-		longTermMems, _ = h.memoryRecall(ctx, chatArea.ID, combinedUserMsg, 5)
-	}
-
 	sessionCtxStr := h.buildSessionContext(ctx, msg, events[len(events)-1].Admins)
-	skillMem := ""
-	if h.Memory != nil && !h.memoryV2Active(chatArea.ID) {
-		skillMem = h.Memory.GetSkillMemory()
-	}
 	systemCtx, err := h.Prompt.BuildSystemPrompt(ctx)
 	if err != nil || strings.TrimSpace(systemCtx) == "" {
 		log.Error("构建系统提示词失败，回退编译期安全内核", "err", err)
@@ -1007,12 +950,6 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 	}
 	for _, spc := range skillPromptContents {
 		instructionParts = append(instructionParts, spc)
-	}
-	if len(longTermMems) > 0 {
-		instructionParts = append(instructionParts, agentprompt.ReadOnlyEvidenceBlock("legacy_long_term_memory", "postgres_v1", longTermMems))
-	}
-	if skillMem != "" {
-		instructionParts = append(instructionParts, agentprompt.ReadOnlyEvidenceBlock("legacy_skill_memory", "postgres_v1", []string{skillMem}))
 	}
 	// Memory V2 middleware 在这个固定位置写入召回结果；未启用或召回失败时会移除标记。
 	instructionParts = append(instructionParts, memoryContextMarker)
@@ -1040,30 +977,7 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 	// 系统规则只通过 ChatModelAgent Instruction 注入一次。输入 messages 只承载
 	// 历史证据与当前消息，避免同一提示词同时出现在 system message 和 Instruction。
 	einoMsgs := make([]*einoschema.Message, 0, len(userMsgs)+1)
-	if h.Memory != nil && !h.memoryV2Active(chatArea.ID) {
-		stMsgs, err := h.Memory.GetShortTermMessages(ctx, chatArea.ID)
-		if err == nil {
-			// 方案2：剔除本批消息（已由下方 userMsgs 注入），避免上下文重复出现
-			batchSet := make(map[string]struct{}, len(batchMsgs))
-			for _, mu := range batchMsgs {
-				batchSet[mu] = struct{}{}
-			}
-			historyItems := make([]string, 0, len(stMsgs))
-			for _, m := range stMsgs {
-				if _, dup := batchSet[m.Content]; dup {
-					continue
-				}
-				role := strings.TrimSpace(m.Role)
-				if role == "" {
-					role = "unknown"
-				}
-				historyItems = append(historyItems, "[role="+role+" name="+strings.TrimSpace(m.Name)+"] "+m.Content)
-			}
-			if history := agentprompt.ReadOnlyEvidenceBlock("recent_chat_history", "redis_v1", historyItems); history != "" {
-				einoMsgs = append(einoMsgs, &einoschema.Message{Role: einoschema.User, Content: history})
-			}
-		}
-	}
+
 	// 批量消息区分：批内非主消息是背景（多人独立发言，不要求逐一回复），
 	// 主消息（本组最后一条）是当前需要回复的消息。避免模型把多人的问题
 	// 拼在一起一次回复（回复串味），也避免并行组重复消费同一消息。
@@ -1239,9 +1153,7 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 				recordedTokens = true
 			}
 			record := h.recordChat(ctx, chatArea.ID, userID, "assistant", text, tokens, callsJSON)
-			if h.Memory != nil && h.legacyMemoryWritesEnabled() && !chatarea.SensitiveText(text) {
-				h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{Role: "assistant", Content: text}, !h.memoryV2Active(chatArea.ID))
-			}
+
 			return record
 		}
 		for _, result := range toolReceipts {

@@ -176,3 +176,27 @@ type PluginRun struct {
 }
 
 func (PluginRun) TableName() string { return "chat_area_plugin_runs" }
+
+// EvidenceFilter 限定当前 ChatArea 内的全部原文证据。
+type EvidenceFilter struct {
+	Source        string
+	Status        string
+	From, Through time.Time
+	Limit, Offset int
+}
+
+// EvidenceView 在查询时统一应用撤销与脱敏规则。
+type EvidenceView struct {
+	ID              int64      `json:"id"`
+	ChatAreaID      string     `json:"chat_area_id"`
+	UserID          int64      `json:"user_id"`
+	Role            string     `json:"role"`
+	Source          string     `json:"source"`
+	SourceRef       string     `json:"source_ref"`
+	Content         string     `json:"content"`
+	ToolSummary     string     `json:"tool_summary,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	ForgottenAt     *time.Time `json:"forgotten_at,omitempty"`
+	ReferencedCount int64      `json:"referenced_count"`
+	Redacted        bool       `json:"redacted"`
+}

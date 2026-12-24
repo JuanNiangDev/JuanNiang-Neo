@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"time"
 
-	"JuanNiang-Neo/internal/memory/modules"
-
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+
+	"JuanNiang-Neo/internal/memory/modules"
 )
 
 type Dao struct {
@@ -34,6 +34,8 @@ func (d *Dao) Setup(ctx context.Context) error {
 		&modules.MemoryFormationJob{},
 		&modules.MemoryIndexOutbox{},
 		&modules.AgentPersonaItem{},
+		&modules.MemoryMigrationRecord{},
+		&modules.MemoryMigrationRun{},
 		&modules.MemoryPolicy{},
 		&modules.PluginMemoryPolicy{},
 		&modules.PluginExecution{},
@@ -519,13 +521,13 @@ func (d *Dao) TouchMemory(ctx context.Context, ids []string) error {
 
 func (d *Dao) ListPersona(ctx context.Context) ([]modules.AgentPersonaItem, error) {
 	var items []modules.AgentPersonaItem
-	err := d.db.WithContext(ctx).Where("status = ?", modules.StatusActive).Order("layer ASC, created_at ASC").Find(&items).Error
+	err := d.db.WithContext(ctx).Where("status = ? AND layer IN ?", modules.StatusActive, []string{"learned_style", "autobiographical"}).Order("layer ASC, created_at ASC").Find(&items).Error
 	return items, err
 }
 
 func (d *Dao) ListAllPersona(ctx context.Context) ([]modules.AgentPersonaItem, error) {
 	var items []modules.AgentPersonaItem
-	err := d.db.WithContext(ctx).Order("layer ASC, created_at ASC").Find(&items).Error
+	err := d.db.WithContext(ctx).Where("layer IN ?", []string{"learned_style", "autobiographical"}).Order("layer ASC, created_at ASC").Find(&items).Error
 	return items, err
 }
 
@@ -701,6 +703,22 @@ func (d *Dao) ListSources(ctx context.Context, memoryItemID string) ([]modules.M
 
 func (d *Dao) ForgetChatArea(ctx context.Context, chatAreaID string) error {
 	return d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		policy, err := d.WithTx(tx).GetPolicy(ctx, chatAreaID)
+		if err != nil {
+			return err
+		}
+		if policy.ChatAreaID != chatAreaID {
+			policy.ID = uuid.NewString()
+			policy.ScopeKey = "chat_area:" + chatAreaID
+			policy.ChatAreaID = chatAreaID
+			if err := d.WithTx(tx).SavePolicy(ctx, &policy); err != nil {
+				return err
+			}
+		}
+		if err := tx.Model(&modules.MemoryPolicy{}).Where("scope_key = ?", "chat_area:"+chatAreaID).Update("working_reset_at", time.Now()).Error; err != nil {
+			return err
+		}
+
 		var ids []string
 		if err := tx.Model(&modules.MemoryItem{}).Where("scope = ? AND chat_area_id = ?", modules.ScopeChatArea, chatAreaID).Pluck("id", &ids).Error; err != nil {
 			return err

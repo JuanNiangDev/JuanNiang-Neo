@@ -15,8 +15,8 @@ var _ pluggin.PluginMemorySink = (*HagoCenter)(nil)
 
 func (h *HagoCenter) RecordExecution(ctx context.Context, execution pluggin.PluginExecutionContext) error {
 	// execution 本身只是审计元数据；cron/direct_send 可能没有触发 ChatArea，
-	// 仍应记录。实际输出是否进入记忆由目标 ChatArea 的灰度策略决定。
-	if h.MemoryV2 == nil || execution.ID == "" || !h.memoryRollout.enabled {
+	// 仍应记录。实际输出是否进入记忆由目标 ChatArea 的区域策略决定。
+	if h.MemoryV2 == nil || execution.ID == "" {
 		return nil
 	}
 	var userID *int64

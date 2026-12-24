@@ -48,7 +48,6 @@ info:
     | 40021 | Plugin 不存在 |
     | 40022 | 插件加载失败 |
     | 40023 | ChatArea 不存在 |
-    | 40024 | Memory 配置不存在 |
     | 40025 | adapter 配置不存在 |
     | 40026 | T2I 配置不存在 |
     | 40027 | Sandbox 配置不存在 |
@@ -79,8 +78,6 @@ tags:
     description: LLM Provider
   - name: MCP
     description: MCP 服务器
-  - name: Memory
-    description: 记忆配置
   - name: Memory V2
     description: Agent Memory V2 条目、策略、人格、插件记忆、遗忘与索引 outbox
   - name: Prompt
@@ -472,126 +469,6 @@ paths:
   # ============================================================
   # Memory
   # ============================================================
-  /memory/{chatAreaID}/short-term:
-    get:
-      deprecated: true
-      tags: [Memory]
-      summary: 获取短期记忆配置
-      description: 获取指定 ChatArea 的短期记忆配置，不存在则自动创建（默认 `window_size=20, auto_compact=false`）。
-      parameters:
-        - $ref: '#/components/parameters/PathChatAreaID'
-      responses:
-        '200':
-          description: 成功
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: '#/components/schemas/FinalResponse'
-                  - type: object
-                    properties:
-                      data:
-                        $ref: '#/components/schemas/ShortTermMemoryResp'
-    put:
-      deprecated: true
-      tags: [Memory]
-      summary: 更新短期记忆配置
-      description: 更新短期记忆配置，同步到运行时 MemoryGroup。
-      parameters:
-        - $ref: '#/components/parameters/PathChatAreaID'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/UpdateShortTermMemoryReq'
-      responses:
-        '200':
-          description: 成功
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: '#/components/schemas/FinalResponse'
-                  - type: object
-                    properties:
-                      data:
-                        $ref: '#/components/schemas/ShortTermMemoryResp'
-
-  /memory/{chatAreaID}/long-term:
-    get:
-      deprecated: true
-      tags: [Memory]
-      summary: 获取长期记忆配置
-      description: 获取长期记忆配置，不存在则自动创建（默认 `hot_area_size=10, hot_memory_ttl=86400`）。
-      parameters:
-        - $ref: '#/components/parameters/PathChatAreaID'
-      responses:
-        '200':
-          description: 成功
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: '#/components/schemas/FinalResponse'
-                  - type: object
-                    properties:
-                      data:
-                        $ref: '#/components/schemas/LongTermMemoryResp'
-    put:
-      deprecated: true
-      tags: [Memory]
-      summary: 更新长期记忆配置
-      description: 更新长期记忆配置，同步到运行时 MemoryGroup。
-      parameters:
-        - $ref: '#/components/parameters/PathChatAreaID'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/UpdateLongTermMemoryReq'
-      responses:
-        '200':
-          description: 成功
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: '#/components/schemas/FinalResponse'
-                  - type: object
-                    properties:
-                      data:
-                        $ref: '#/components/schemas/LongTermMemoryResp'
-
-  /memory/sync-rag:
-    post:
-      deprecated: true
-      tags: [Memory]
-      summary: 同步旧版长期记忆到 RAG
-      description: 已弃用；Memory V2 通过可靠 outbox 自动同步索引。
-      responses:
-        '200':
-          description: 成功
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FinalResponse'
-
-  /memory/sync-rag/stream:
-    get:
-      deprecated: true
-      tags: [Memory]
-      summary: 订阅旧版长期记忆 RAG 同步进度
-      description: 已弃用；迁移期间保留一个版本。
-      responses:
-        '200':
-          description: Server-Sent Events 进度流
-          content:
-            text/event-stream:
-              schema:
-                type: string
-
   /memory-v2/items:
     get:
       tags: [Memory V2]
@@ -624,11 +501,18 @@ paths:
   /memory-v2/status:
     get:
       tags: [Memory V2]
-      summary: 查询 V1 迁移与 V2 后台队列收敛状态
+      summary: 查询最近 CLI 迁移与形成、索引队列状态
       responses:
         '200':
-          description: 成功
-          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+          description: 尚未执行 CLI 时不返回 last_run
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data: {$ref: '#/components/schemas/MemoryV2MigrationStatus'}
 
   /memory-v2/items/{id}/sources:
     get:
@@ -750,7 +634,7 @@ paths:
     post:
       tags: [Memory V2]
       summary: 新增或更新人格条目
-      description: 仅管理员可操作；layer 可以是 core、learned_style 或 autobiographical，聊天内容不能直接生成这些条目。
+      description: 仅管理员可操作；layer 仅限 learned_style 或 autobiographical；核心人格使用 personality Prompt，聊天内容不能直接生成这些条目。
       requestBody:
         required: true
         content:
@@ -760,6 +644,85 @@ paths:
         '200':
           description: 成功
           content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/persona/{id}:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [Memory V2]
+      summary: 查看表达风格或自传记忆
+      responses:
+        '200':
+          description: 脱离核心人格的 Memory 人格条目
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data: {$ref: '#/components/schemas/MemoryV2PersonaItem'}
+    put:
+      tags: [Memory V2]
+      summary: 修改表达风格或自传记忆
+      description: ID、层、来源与创建时间由服务端保留。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content, status, confidence]
+              properties:
+                content: {type: string, maxLength: 2000}
+                status: {type: string, enum: [candidate, active, disabled]}
+                confidence: {type: number, minimum: 0, maximum: 1}
+      responses:
+        '200':
+          description: 操作结果
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+    delete:
+      tags: [Memory V2]
+      summary: 软删除表达风格或自传记忆
+      responses:
+        '200':
+          description: 操作结果
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+  /memory-v2/persona/{id}/toggle:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    put:
+      tags: [Memory V2]
+      summary: 激活或停用表达风格或自传记忆
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [is_active]
+              properties:
+                is_active: {type: boolean}
+      responses:
+        '200':
+          description: 操作结果
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/plugin-policies/catalog:
+    get:
+      tags: [Memory V2]
+      summary: 查询已安装、停用及已卸载留存策略的插件目录
+      responses:
+        '200':
+          description: manifest、管理员覆盖与有效策略
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data: {type: array, items: {$ref: '#/components/schemas/PluginMemoryCatalogItem'}}
 
   /memory-v2/plugin-items:
     get:
@@ -1576,6 +1539,54 @@ paths:
                     properties:
                       data:
                         $ref: '#/components/schemas/ChatRecordListResp'
+
+  /chat-areas/{id}/evidence:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 分页查询本区域全部新旧原文证据
+      description: 列表与详情使用相同脱敏投影；已撤销正文屏蔽。
+      parameters:
+        - {name: source, in: query, schema: {type: string, enum: [user, agent, plugin, groupmgr, legacy]}}
+        - {name: status, in: query, schema: {type: string, enum: [visible, revoked]}}
+        - {name: from, in: query, schema: {type: string, format: date-time}}
+        - {name: through, in: query, schema: {type: string, format: date-time}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
+      responses:
+        '200':
+          description: 分页结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          total: {type: integer}
+                          list: {type: array, items: {$ref: '#/components/schemas/MemoryEvidence'}}
+  /chat-areas/{id}/evidence/{recordID}:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+      - {name: recordID, in: path, required: true, schema: {type: integer, format: int64, minimum: 1}}
+    get:
+      tags: [ChatArea]
+      summary: 查看本区域的脱敏证据详情
+      responses:
+        '200':
+          description: 越区或不存在返回业务状态 40057
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data: {$ref: '#/components/schemas/MemoryEvidence'}
 
   /chat-areas/{id}/evidence/{recordID}/forget:
     parameters:
@@ -3620,16 +3631,70 @@ components:
         plugin_long_term: {type: string, enum: [explicit, extract]}
         enabled: {type: boolean}
 
+    MemoryEvidence:
+      type: object
+      properties:
+        id: {type: integer, format: int64}
+        chat_area_id: {type: string, format: uuid}
+        user_id: {type: integer, format: int64}
+        role: {type: string}
+        source: {type: string}
+        source_ref: {type: string}
+        content: {type: string, description: 已撤销或敏感正文为空}
+        tool_summary: {type: string}
+        created_at: {type: string, format: date-time}
+        forgotten_at: {type: string, format: date-time, nullable: true}
+        referenced_count: {type: integer}
+        redacted: {type: boolean}
+    PluginMemoryCatalogItem:
+      type: object
+      properties:
+        plugin_ppid: {type: string}
+        name: {type: string}
+        description: {type: string}
+        version: {type: string}
+        installed: {type: boolean}
+        is_active: {type: boolean}
+        policy_source: {type: string, enum: [manifest, override]}
+        manifest: {$ref: '#/components/schemas/MemoryV2PluginPolicy'}
+        override: {$ref: '#/components/schemas/MemoryV2PluginPolicy'}
+        current: {$ref: '#/components/schemas/MemoryV2PluginPolicy'}
+
+    MemoryV2MigrationRun:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time, nullable: true}
+        status: {type: string, enum: [running, completed, failed]}
+        added: {type: integer}
+        reused: {type: integer}
+        skipped: {type: integer}
+        failed: {type: integer}
+    MemoryV2MigrationStatus:
+      type: object
+      properties:
+        last_run: {$ref: '#/components/schemas/MemoryV2MigrationRun'}
+        imported_legacy_summaries: {type: integer, format: int64}
+        imported_style_candidates: {type: integer, format: int64}
+        pending_formation: {type: integer, format: int64}
+        running_formation: {type: integer, format: int64}
+        pending_outbox: {type: integer, format: int64}
+        running_outbox: {type: integer, format: int64}
+        failed_outbox: {type: integer, format: int64}
+
     MemoryV2PersonaItem:
       type: object
       required: [layer, content]
       properties:
         id: {type: string, format: uuid}
-        layer: {type: string, enum: [core, learned_style, autobiographical]}
+        layer: {type: string, enum: [learned_style, autobiographical]}
         content: {type: string}
         status: {type: string, enum: [candidate, active, disabled]}
         confidence: {type: number, minimum: 0, maximum: 1}
-        source: {type: string}
+        source: {type: string, readOnly: true}
+        created_at: {type: string, format: date-time, readOnly: true}
+        updated_at: {type: string, format: date-time, readOnly: true}
 
     MemoryV2PluginPolicy:
       type: object
@@ -3640,63 +3705,12 @@ components:
         output: {type: string, enum: [working, none]}
         long_term: {type: string, enum: [explicit, extract]}
 
-    ShortTermMemoryResp:
-      type: object
-      properties:
-        id:
-          type: string
-          format: uuid
-        chat_area_id:
-          type: string
-        window_size:
-          type: integer
-          description: 滑动窗口大小
-        auto_compact:
-          type: boolean
-        created_at:
-          type: string
-          format: date-time
-
-    UpdateShortTermMemoryReq:
-      type: object
-      properties:
-        window_size:
-          type: integer
-        auto_compact:
-          type: boolean
-      required: [window_size, auto_compact]
-
-    LongTermMemoryResp:
-      type: object
-      properties:
-        id:
-          type: string
-          format: uuid
-        chat_area_id:
-          type: string
-        hot_area_size:
-          type: integer
-        hot_memory_ttl:
-          type: integer
-          description: 热区 TTL（秒）
-        created_at:
-          type: string
-          format: date-time
-
-    UpdateLongTermMemoryReq:
-      type: object
-      properties:
-        hot_area_size:
-          type: integer
-        hot_memory_ttl:
-          type: integer
-          description: 热区 TTL（秒）
-      required: [hot_area_size, hot_memory_ttl]
-
     # ---------- Prompt ----------
     PromptResp:
       type: object
       properties:
+        source: {type: string}
+        updated_at: {type: string, format: date-time}
         id:
           type: string
           format: uuid

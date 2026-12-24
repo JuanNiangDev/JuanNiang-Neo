@@ -39,17 +39,6 @@ func TestReadOnlyEvidenceEscapesBoundaryInjection(t *testing.T) {
 	}
 }
 
-func TestBuildFullContextUsesTypedEvidence(t *testing.T) {
-	pm := NewPromptManager(nil)
-	got, err := pm.BuildFullContext(context.Background(), []string{"用户偏好短句"}, "群内把机器人叫团子")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Count(got, `<EVIDENCE `) != 2 || !strings.Contains(got, `type="legacy_long_term_memory"`) {
-		t.Fatalf("V1 记忆没有统一编码为 typed evidence: %s", got)
-	}
-}
-
 func TestPreviewReturnsStableMetadataAndWarnings(t *testing.T) {
 	pm := NewPromptManager(nil)
 	first, err := pm.Preview(context.Background())

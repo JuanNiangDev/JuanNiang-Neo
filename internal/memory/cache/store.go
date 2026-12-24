@@ -3,6 +3,7 @@ package cache
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	corecache "JuanNiang-Neo/internal/core/cache"
@@ -27,14 +28,11 @@ func (s *Store) Append(ctx context.Context, chatAreaID string, message modules.W
 	if ttl <= 0 {
 		ttl = 7 * 24 * time.Hour
 	}
-	k := key(chatAreaID)
-	if err := s.cache.RPush(ctx, k, message); err != nil {
+	encoded, err := json.Marshal(message)
+	if err != nil {
 		return err
 	}
-	if err := s.cache.LTrim(ctx, k, int64(-window), -1); err != nil {
-		return err
-	}
-	return s.cache.Expire(ctx, k, ttl)
+	return s.cache.AppendWorking(ctx, key(chatAreaID), string(encoded), message.ObservationID, window, ttl)
 }
 
 func (s *Store) List(ctx context.Context, chatAreaID string) ([]modules.WorkingMessage, error) {
@@ -61,4 +59,17 @@ func (s *Store) Clear(ctx context.Context, chatAreaID string) error {
 		return nil
 	}
 	return s.cache.Del(ctx, key(chatAreaID))
+}
+
+// RestoreIfEmpty 只在工作窗口为空时恢复经过证据校验的消息。
+func (s *Store) RestoreIfEmpty(ctx context.Context, area string, messages []modules.WorkingMessage, ttl time.Duration) error {
+	values := make([]string, 0, len(messages))
+	for _, message := range messages {
+		encoded, err := json.Marshal(message)
+		if err != nil {
+			return err
+		}
+		values = append(values, string(encoded))
+	}
+	return s.cache.RestoreListIfEmpty(ctx, key(area), values, ttl)
 }

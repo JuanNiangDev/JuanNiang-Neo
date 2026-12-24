@@ -2,13 +2,14 @@ package dao
 
 import (
 	"context"
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	coredao "JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/models"
 	"JuanNiang-Neo/internal/memory/modules"
-
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // WorkingEvidence 批量解析已有证据，保留 tombstone 以堵住 Redis 回放。
@@ -57,4 +58,14 @@ func (d *Dao) EvidenceArea(ctx context.Context, id int64) (string, error) {
 	var record models.ChatRecord
 	err := d.db.WithContext(ctx).Select("chat_area_id").First(&record, id).Error
 	return record.ChatAreaID, err
+}
+
+// RecentWorkingEvidence 仅读取同区域内仍可见的普通对话证据，用于空窗口恢复。
+// 历史插件输出的接收策略无法证明，继续由实时输出入口接收。
+func (d *Dao) RecentWorkingEvidence(ctx context.Context, area string, after time.Time, limit int) ([]models.ChatRecord, error) {
+	var rows []models.ChatRecord
+	err := d.db.WithContext(ctx).Where("chat_area_id = ? AND forgotten_at IS NULL AND created_at > ?", area, after).
+		Where("(source IN ? OR source IS NULL)", []string{"", models.ChatSourceUser, models.ChatSourceAgent}).
+		Where("role IN ?", []string{"user", "assistant"}).Order("created_at DESC, id DESC").Limit(limit).Find(&rows).Error
+	return rows, err
 }

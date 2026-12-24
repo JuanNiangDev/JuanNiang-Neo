@@ -1,10 +1,11 @@
 package dao
 
 import (
-	"JuanNiang-Neo/internal/core/models"
 	"context"
 
 	"gorm.io/gorm"
+
+	"JuanNiang-Neo/internal/core/models"
 )
 
 type PromptDAO struct{ db *gorm.DB }
@@ -15,7 +16,14 @@ func (d *PromptDAO) Create(ctx context.Context, p *models.Prompt) error {
 	if p.ID == "" {
 		p.ID = newUUID()
 	}
-	return d.db.WithContext(ctx).Create(p).Error
+	active := p.IsActive
+	return d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(p).Error; err != nil {
+			return err
+		}
+		p.IsActive = active
+		return tx.Model(p).UpdateColumn("is_active", active).Error
+	})
 }
 
 func (d *PromptDAO) GetByID(ctx context.Context, id string) (*models.Prompt, error) {

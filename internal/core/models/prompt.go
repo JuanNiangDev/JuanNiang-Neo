@@ -17,6 +17,7 @@ const (
 )
 
 type Prompt struct {
+	Source   string     `gorm:"default:admin"`
 	ID       string     `gorm:"primaryKey;type:uuid"`
 	Name     string     `gorm:"not null"`
 	Content  string     `gorm:"type:text;not null"`
