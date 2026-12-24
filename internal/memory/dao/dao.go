@@ -51,9 +51,11 @@ func (d *Dao) Setup(ctx context.Context) error {
 		return nil
 	}
 	statements := []string{
-		"CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_active_fact ON memory_items " +
-			"(scope, chat_area_id, COALESCE(subject_user_id, 0), fact_key) " +
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_active_fact_by_plugin ON memory_items " +
+			"(scope, chat_area_id, COALESCE(subject_user_id, 0), COALESCE(plugin_ppid, ''), fact_key) " +
 			"WHERE status = 'active' AND fact_key <> '' AND deleted_at IS NULL",
+		// 先建新约束再移除旧约束，升级期间始终有活跃事实唯一性保护。
+		"DROP INDEX IF EXISTS idx_memory_active_fact",
 		"CREATE INDEX IF NOT EXISTS idx_memory_items_content_trgm ON memory_items USING GIN (content gin_trgm_ops)",
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_idempotency_nonempty ON memory_items (idempotency_key) " +
 			"WHERE idempotency_key <> '' AND deleted_at IS NULL",
@@ -287,7 +289,7 @@ func (d *Dao) SavePluginExecution(ctx context.Context, execution *modules.Plugin
 	}).Create(execution).Error
 }
 
-// UpsertMemory 原子处理同一 scope/subject/fact_key 的版本替换，并写入索引 outbox。
+// UpsertMemory 原子处理同一 scope/subject/plugin/fact_key 的版本替换，并写入索引 outbox。
 func (d *Dao) UpsertMemory(ctx context.Context, item *modules.MemoryItem, source *modules.MemorySource, namespace string) error {
 	var sources []modules.MemorySource
 	if source != nil {
@@ -323,7 +325,7 @@ func (d *Dao) UpsertMemorySources(ctx context.Context, item *modules.MemoryItem,
 					return err
 				}
 			}
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
 		}
@@ -340,6 +342,7 @@ func (d *Dao) UpsertMemorySources(ctx context.Context, item *modules.MemoryItem,
 		if item.FactKey != "" {
 			q := tx.Where("scope = ? AND chat_area_id = ? AND fact_key = ? AND status IN ?",
 				item.Scope, item.ChatAreaID, item.FactKey, []modules.MemoryStatus{modules.StatusActive, modules.StatusDormant})
+			q = q.Where("COALESCE(plugin_ppid, '') = ?", item.PluginPPID)
 			if item.SubjectUserID == nil {
 				q = q.Where("subject_user_id IS NULL")
 			} else {
@@ -675,10 +678,15 @@ func (d *Dao) ListMemory(ctx context.Context, chatAreaID, ppid, executionID, kin
 		q = q.Where("scope = ? AND chat_area_id = ?", modules.ScopeChatArea, chatAreaID)
 	}
 	if ppid != "" {
-		q = q.Where("plugin_ppid = ?", ppid)
+		q = q.Where(`(plugin_ppid = ? OR EXISTS (
+			SELECT 1 FROM memory_sources ms WHERE ms.memory_item_id = memory_items.id
+			AND (ms.plugin_ppid = ? OR ms.plugin_execution_id IN
+			(SELECT id FROM plugin_executions WHERE plugin_ppid = ?))))`, ppid, ppid, ppid)
 	}
 	if executionID != "" {
-		q = q.Where("plugin_execution_id = ?", executionID)
+		q = q.Where(`(plugin_execution_id = ? OR EXISTS (
+			SELECT 1 FROM memory_sources ms WHERE ms.memory_item_id = memory_items.id
+			AND ms.plugin_execution_id = ?))`, executionID, executionID)
 	}
 	if kind != "" {
 		q = q.Where("kind = ?", kind)

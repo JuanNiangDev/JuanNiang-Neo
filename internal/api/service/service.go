@@ -955,6 +955,10 @@ func (s *Service) UpdatePrompt(ctx context.Context, c *app.RequestContext) {
 	}
 
 	// 禁止用户将类型改为 system
+	// 已存在的非锁定 System 允许原样编辑，但保存时归一为可管理的 Custom。
+	if existing.Type == models.PromptTypeSystem && data.Type == models.PromptTypeSystem {
+		data.Type = models.PromptTypeCustom
+	}
 	if data.Type != models.PromptTypePersonality && data.Type != models.PromptTypeCustom {
 		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.PromptIsSystem, dto.ErrorDetail{ErrorDetail: "system 类型由系统保留，请使用 personality 或 custom"}))
 		return

@@ -34,6 +34,8 @@ type PromptManager struct {
 	mu     sync.RWMutex
 	cached string
 	valid  bool
+	// generation 防止修改后的 Invalidate 被尚在执行的旧编译覆盖。
+	generation uint64
 }
 
 func NewPromptManager(dao *dao.PromptDAO) *PromptManager {
@@ -58,6 +60,7 @@ func (pm *PromptManager) BuildSystemPrompt(ctx context.Context) (string, error) 
 		pm.mu.RUnlock()
 		return s, nil
 	}
+	generation := pm.generation
 	pm.mu.RUnlock()
 
 	var parts []string
@@ -133,8 +136,10 @@ func (pm *PromptManager) BuildSystemPrompt(ctx context.Context) (string, error) 
 	// 临时数据库故障时不缓存降级结果，让下一轮有机会自动恢复可选提示词。
 	if !degraded {
 		pm.mu.Lock()
-		pm.cached = result
-		pm.valid = true
+		if pm.generation == generation {
+			pm.cached = result
+			pm.valid = true
+		}
 		pm.mu.Unlock()
 	}
 	return result, nil
@@ -146,6 +151,7 @@ func (pm *PromptManager) Invalidate() {
 		return
 	}
 	pm.mu.Lock()
+	pm.generation++
 	pm.valid = false
 	pm.cached = ""
 	pm.mu.Unlock()

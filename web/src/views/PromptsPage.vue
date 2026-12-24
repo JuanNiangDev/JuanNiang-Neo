@@ -30,7 +30,7 @@
       <v-data-table :items="filtered" :headers="headers" :loading="loading" class="scroll-table prompt-table" no-data-text="暂无提示词">
         <template #item.name="{ item }">{{ item.is_system ? '系统行为内核' : item.name }}</template>
         <template #item.content="{ item }"><div class="prompt-content-preview">{{ item.content }}</div></template>
-        <template #item.type="{ item }">{{ item.type === 'system' ? 'System' : item.type === 'custom' ? 'Custom' : '核心人格' }}</template>
+        <template #item.type="{ item }">{{ item.type === 'system' ? item.is_system ? 'System' : 'System（历史）' : item.type === 'custom' ? 'Custom' : '核心人格' }}</template>
         <template #item.is_active="{ item }">
           <v-chip size="small" variant="tonal" :color="item.is_system || item.is_active ? 'success' : 'secondary'">{{ item.is_system ? '系统锁定' : item.is_active ? '生效' : '停用' }}</v-chip>
         </template>
@@ -55,6 +55,9 @@
           <v-card-text>
             <v-text-field v-model="draft.name" label="名称" :readonly="draft.is_system" />
             <v-textarea v-model="draft.content" label="内容" :readonly="draft.is_system" rows="13" class="prompt-editor" />
+            <v-alert v-if="draft.type === 'system' && !draft.is_system" type="info" variant="tonal" density="compact" class="mb-3">
+              历史 System 提示词仍按原顺序生效；保存后转为 Custom。
+            </v-alert>
             <v-switch v-if="!draft.is_system" v-model="draft.is_active" label="启用" hide-details />
             <div v-if="draft.id" class="text-caption text-medium-emphasis mt-3">
               来源 {{ draft.source || '管理员' }} · 更新于 {{ areaTime(draft.updated_at) }}
@@ -120,7 +123,7 @@ const typeOptions = [{ title: '全部', value: '' }, { title: 'System', value: '
 const items = ref<PromptResp[]>([])
 const filtered = computed(() => items.value.filter(item => tab.value === 'persona'
   ? item.type === 'personality'
-  : (item.type === 'custom' || item.type === 'system' && item.is_system) && (!typeFilter.value || item.type === typeFilter.value)))
+  : (item.type === 'custom' || item.type === 'system') && (!typeFilter.value || item.type === typeFilter.value)))
 const headers = [
   { title: '名称', key: 'name' }, { title: '内容', key: 'content' }, { title: '类型', key: 'type' },
   { title: '状态', key: 'is_active' }, { title: '来源', key: 'source' }, { title: '创建时间', key: 'created_at' },
@@ -163,7 +166,7 @@ function openEditor(item?: PromptResp) {
 
 async function save() {
   if (saving.value || draft.value.is_system) return
-  const payload = { name: draft.value.name.trim(), content: draft.value.content.trim(), type: draft.value.type, is_active: draft.value.is_active }
+  const payload = { name: draft.value.name.trim(), content: draft.value.content.trim(), type: draft.value.type === 'system' ? 'custom' : draft.value.type, is_active: draft.value.is_active }
   if (!payload.name || !payload.content) { dialogError.value = '请输入名称和内容'; return }
   saving.value = true
   dialogError.value = ''

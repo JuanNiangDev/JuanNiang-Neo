@@ -178,13 +178,15 @@
               <v-select v-model="draft.layer" label="记忆层" :items="layerOptions" />
               <v-text-field v-model.number="draft.subject_user_id" label="成员 QQ（可选）" clearable type="number" />
               <v-text-field v-model="draft.fact_key" label="事实键" />
+              <v-text-field v-if="draft.kind === 'state'" v-model.number="draft.ttl_minutes" label="有效期（分钟）"
+                type="number" min="1" max="259200" step="1" hint="1–259200 分钟，最多 180 天" persistent-hint />
               <v-textarea v-model="draft.content" label="记忆内容" rows="3" :counter="500" class="settings-span" />
               <v-alert v-if="addError" type="error" variant="tonal" density="compact" class="settings-span">{{ addError }}</v-alert>
             </div>
           </v-card-text>
           <v-card-actions class="justify-end">
             <v-btn variant="text" :disabled="mutation === 'add'" @click="newMemoryOpen = false">取消</v-btn>
-            <v-btn type="submit" color="primary" variant="flat" :disabled="!validContent(draft.content)" :loading="mutation === 'add'">新增</v-btn>
+            <v-btn type="submit" color="primary" variant="flat" :disabled="!validContent(draft.content) || !validExpiry" :loading="mutation === 'add'">新增</v-btn>
           </v-card-actions>
         </v-form>
       </v-card>
@@ -354,8 +356,11 @@ const policy = ref<MemoryV2Policy>()
 const executions = ref<ExecutionRow[]>([])
 const outbox = ref<OutboxRow[]>([])
 const migration = ref<MigrationStatus>()
-const emptyDraft = () => ({ kind: 'fact', layer: 'long' as 'long' | 'short', subject_user_id: null as number | null, fact_key: '', content: '' })
+const emptyDraft = () => ({ kind: 'fact', layer: 'long' as 'long' | 'short', subject_user_id: null as number | null, fact_key: '', content: '', ttl_minutes: 60 })
 const draft = ref(emptyDraft())
+const validExpiry = computed(() => draft.value.kind !== 'state' || (
+  Number.isInteger(draft.value.ttl_minutes) && draft.value.ttl_minutes >= 1 && draft.value.ttl_minutes <= 259200
+))
 const newMemoryOpen = ref(false)
 const addError = ref('')
 
@@ -474,10 +479,12 @@ async function savePolicy() {
 
 async function addItem() {
   const area = chatAreaId.value
-  if (!area || !validContent(draft.value.content)) return
+  if (!area || !validContent(draft.value.content) || !validExpiry.value) return
   addError.value = ''
   const added = await write('add', () => memoryV2Api.add({
-    ...draft.value, subject_user_id: draft.value.subject_user_id || undefined,
+    kind: draft.value.kind, layer: draft.value.layer, fact_key: draft.value.fact_key,
+    subject_user_id: draft.value.subject_user_id || undefined,
+    expires_at: draft.value.kind === 'state' ? new Date(Date.now() + draft.value.ttl_minutes * 60000).toISOString() : undefined,
     content: draft.value.content.trim(), scope: 'chat_area', chat_area_id: area, confidence: 1, importance: 0.5,
   }), '记忆已新增', message => { addError.value = message })
   if (added && area === chatAreaId.value) {

@@ -89,6 +89,24 @@ func TestPromptAndPersonaCRUDInvalidateContext(t *testing.T) {
 	if err := db.Unscoped().First(&row, "id = ?", id).Error; err != nil || !row.DeletedAt.Valid {
 		t.Fatalf("not soft-deleted: %+v %v", row, err)
 	}
+	// 升级前的普通 System 继续可见、生效；编辑后转为 Custom，不能创建新 System。
+	legacy := models.Prompt{Name: "旧 System", Type: models.PromptTypeSystem, Content: "LEGACY-SYSTEM", IsActive: true}
+	if err := svc.DAO.Prompt.Create(context.Background(), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	svc.PromptMgr.Invalidate()
+	check("LEGACY-SYSTEM", 1)
+	if status, _ := request("POST", "/prompts", map[string]any{"name": "illegal", "content": "new system", "type": "system"}); status == 0 {
+		t.Fatal("created nonlocked system")
+	}
+	if status, _ := request("PUT", "/prompts/"+legacy.ID, map[string]any{"name": "已管理的规则", "content": "UPDATED-LEGACY-SYSTEM", "type": "system", "is_active": true}); status != 0 {
+		t.Fatal("legacy system edit failed")
+	}
+	updated, err := svc.DAO.Prompt.GetByID(context.Background(), legacy.ID)
+	if err != nil || updated.Type != models.PromptTypeCustom || updated.IsSystem {
+		t.Fatalf("legacy normalization failed: %+v err=%v", updated, err)
+	}
+	check("UPDATED-LEGACY-SYSTEM", 1)
 	status, _ = request("POST", "/persona", map[string]any{"layer": "core", "content": "cannot inject core"})
 	if status == 0 {
 		t.Fatal("core accepted via memory")

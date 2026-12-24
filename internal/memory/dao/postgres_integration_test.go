@@ -3,6 +3,7 @@ package dao
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,65 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+func TestPostgresPluginFactIndexUpgrade(t *testing.T) {
+	db, _ := openPostgresMemoryTest(t)
+	ctx := context.Background()
+	schemaName := "memory_fix_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if err := db.Exec("CREATE SCHEMA " + schemaName).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Exec("DROP SCHEMA " + schemaName + " CASCADE") })
+	err := db.Connection(func(conn *gorm.DB) error {
+		// Connection 回调给的是可变 statement；每次查询必须从干净 session 派生。
+		conn = conn.Session(&gorm.Session{NewDB: true})
+		if err := conn.Exec("SET search_path TO " + schemaName + ", public").Error; err != nil {
+			return err
+		}
+		defer conn.Exec("SET search_path TO public")
+		d := NewDao(conn)
+		if err := d.Setup(ctx); err != nil {
+			return err
+		}
+		if err := conn.Exec("DROP INDEX idx_memory_active_fact_by_plugin").Error; err != nil {
+			return err
+		}
+		if err := conn.Exec("CREATE UNIQUE INDEX idx_memory_active_fact ON memory_items (scope,chat_area_id,COALESCE(subject_user_id,0),fact_key) WHERE status = 'active' AND fact_key <> '' AND deleted_at IS NULL").Error; err != nil {
+			return err
+		}
+		first := modules.MemoryItem{Scope: modules.ScopeChatArea, ChatAreaID: "index-upgrade", Kind: modules.KindFact, FactKey: "enabled", PluginPPID: "a", Content: "a enabled"}
+		if err := d.UpsertMemory(ctx, &first, nil, "chat_area:index-upgrade"); err != nil {
+			return err
+		}
+		if err := d.Setup(ctx); err != nil {
+			return err
+		}
+		second := modules.MemoryItem{Scope: modules.ScopeChatArea, ChatAreaID: "index-upgrade", Kind: modules.KindFact, FactKey: "enabled", PluginPPID: "b", Content: "b enabled"}
+		if err := d.UpsertMemory(ctx, &second, nil, "chat_area:index-upgrade"); err != nil {
+			return err
+		}
+		var n int64
+		if err := conn.Model(&modules.MemoryItem{}).Where("status = ?", modules.StatusActive).Count(&n).Error; err != nil {
+			return err
+		}
+		if n != 2 {
+			t.Fatalf("different plugins collided: %d", n)
+		}
+		// 重复启动保持幂等，数据库仍拒绝同插件、同事实槽位的第二个活跃值。
+		if err := d.Setup(ctx); err != nil {
+			return err
+		}
+		duplicate := first
+		duplicate.ID = uuid.NewString()
+		if err := conn.Create(&duplicate).Error; err == nil {
+			t.Fatal("same-plugin duplicate slot bypassed unique index")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func openPostgresMemoryTest(t *testing.T) (*gorm.DB, *Dao) {
 	t.Helper()

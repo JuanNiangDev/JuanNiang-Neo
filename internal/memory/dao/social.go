@@ -218,14 +218,19 @@ func (d *Dao) revokeChatRecordSources(ctx context.Context, recordID int64, recor
 	return revoked, err
 }
 
-func (d *Dao) ListDecayCandidates(ctx context.Context, limit int) ([]modules.MemoryItem, error) {
+// ListDecayCandidates 按不会随衰减更新的 ID 遍历，兼容旧数据空的强度时间，
+// 避免固定/宽限期条目占满首批，也避免更新衰减时间导致重扫。
+func (d *Dao) ListDecayCandidates(ctx context.Context, afterID string, limit int) ([]modules.MemoryItem, error) {
 	if limit <= 0 {
 		limit = 500
 	}
 	var items []modules.MemoryItem
-	err := d.db.WithContext(ctx).
-		Where("scope = ? AND status IN ?", modules.ScopeChatArea, []modules.MemoryStatus{modules.StatusActive, modules.StatusDormant}).
-		Order("strength_updated_at ASC").Limit(limit).Find(&items).Error
+	q := d.db.WithContext(ctx).
+		Where("scope = ? AND status IN ?", modules.ScopeChatArea, []modules.MemoryStatus{modules.StatusActive, modules.StatusDormant})
+	if afterID != "" {
+		q = q.Where("id > ?", afterID)
+	}
+	err := q.Order("id ASC").Limit(limit).Find(&items).Error
 	return items, err
 }
 

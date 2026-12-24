@@ -322,6 +322,7 @@ func (s *Service) ProposePluginMemory(ctx context.Context, proposal modules.Plug
 	}
 	source := newSource(nil, "", proposal.ExecutionID, proposal.Content, time.Now())
 	source.SourceType = "plugin"
+	source.PluginPPID = proposal.PluginPPID
 	return s.dao.UpsertMemory(ctx, &item, &source, chatNamespace(proposal.ChatAreaID))
 }
 
@@ -426,11 +427,32 @@ collect:
 		}
 	}
 
+	// 插件来源可能只保存在证据链上（旧数据或多来源条目），分类器需在融合前
+	// 统一检查，不能靠未必存在的 item.PluginPPID 决定可见性。
+	pluginDerived := make(map[string]bool)
+	if req.Consumer == modules.ConsumerRelevance || req.Consumer == modules.ConsumerModeration {
+		var ids []string
+		for _, r := range results {
+			for _, item := range r.items {
+				ids = append(ids, item.ID)
+			}
+			for _, hit := range r.hits {
+				ids = append(ids, hit.ID)
+			}
+		}
+		blocked, err := s.dao.PluginDerivedMemoryIDs(ctx, req.ChatAreaID, ids)
+		if err != nil {
+			return modules.RecallBundle{}, fmt.Errorf("recall -> plugin provenance: %w", err)
+		}
+		for _, id := range blocked {
+			pluginDerived[id] = true
+		}
+	}
 	itemByID := make(map[string]modules.MemoryItem)
 	ranks := make(map[string]float64)
 	addRanked := func(items []modules.MemoryItem, weight float64) {
 		for i, item := range items {
-			if !slices.Contains(kinds, item.Kind) || !consumerAllowsItem(req.Consumer, item) {
+			if !slices.Contains(kinds, item.Kind) || pluginDerived[item.ID] || !consumerAllowsItem(req.Consumer, item) {
 				continue
 			}
 			itemByID[item.ID] = item
@@ -446,7 +468,7 @@ collect:
 		}
 		if items, err := s.dao.GetMemoryByIDs(ctx, req.ChatAreaID, subjectUserIDs, ids); err == nil {
 			for _, item := range items {
-				if slices.Contains(kinds, item.Kind) && consumerAllowsItem(req.Consumer, item) {
+				if slices.Contains(kinds, item.Kind) && !pluginDerived[item.ID] && consumerAllowsItem(req.Consumer, item) {
 					itemByID[item.ID] = item
 				}
 			}
@@ -669,6 +691,7 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 			Kind: proposal.Kind, Layer: proposal.Layer, FactKey: proposal.FactKey, Content: proposal.Content,
 			Status: modules.StatusActive, Confidence: proposal.Confidence, Importance: proposal.Importance, ExpiresAt: expires,
 		}
+		applyPluginOrigin(&item, sources)
 		if err := s.prepareMemoryItem(ctx, &item); err != nil {
 			return err
 		}
@@ -885,8 +908,11 @@ func (s *Service) AddMemory(ctx context.Context, isAdmin bool, item modules.Memo
 	if item.Kind != modules.KindFact && item.Kind != modules.KindProfile && item.Kind != modules.KindEpisode && item.Kind != modules.KindRelationship && item.Kind != modules.KindState && item.Kind != modules.KindGroupCulture && item.Kind != modules.KindLegacySummary {
 		return ErrInvalidProposal
 	}
-	if item.Kind == modules.KindState && item.ExpiresAt == nil {
-		return ErrInvalidProposal
+	if item.Kind == modules.KindState {
+		now := time.Now()
+		if item.ExpiresAt == nil || !item.ExpiresAt.After(now) || item.ExpiresAt.After(now.Add(180*24*time.Hour)) {
+			return fmt.Errorf("%w: 状态记忆的有效期必须在未来 180 天内", ErrInvalidProposal)
+		}
 	}
 	item.ID = ""
 	item.Status = modules.StatusActive
@@ -984,36 +1010,49 @@ func (s *Service) SavePluginPolicy(ctx context.Context, policy *modules.PluginMe
 // items retain their full auditable text in PostgreSQL but leave RAG and all
 // model context until a user pins or explicitly restores them.
 func (s *Service) RunGC(ctx context.Context, now time.Time) error {
-	if _, err := s.dao.ExpireItems(ctx, now, 500); err != nil {
-		return err
-	}
-	items, err := s.dao.ListDecayCandidates(ctx, 500)
-	if err != nil {
-		return err
+	for {
+		n, err := s.dao.ExpireItems(ctx, now, 500)
+		if err != nil {
+			return err
+		}
+		if n < 500 {
+			break
+		}
 	}
 	policies := make(map[string]modules.MemoryPolicy)
-	for _, item := range items {
-		policy, ok := policies[item.ChatAreaID]
-		if !ok {
-			policy, err = s.dao.GetPolicy(ctx, item.ChatAreaID)
-			if err != nil {
-				return err
-			}
-			policies[item.ChatAreaID] = policy
+	var afterID string
+	for {
+		items, err := s.dao.ListDecayCandidates(ctx, afterID, 500)
+		if err != nil {
+			return err
 		}
-		if item.Status == modules.StatusDormant {
-			if item.GraceExpiresAt != nil && !item.GraceExpiresAt.After(now) {
-				if err := s.dao.ExpireDormantMemory(ctx, item.ID, now); err != nil {
+		if len(items) == 0 {
+			break
+		}
+		afterID = items[len(items)-1].ID
+		for _, item := range items {
+			policy, ok := policies[item.ChatAreaID]
+			if !ok {
+				policy, err = s.dao.GetPolicy(ctx, item.ChatAreaID)
+				if err != nil {
 					return err
 				}
+				policies[item.ChatAreaID] = policy
 			}
-			continue
-		}
-		strength := modules.EffectiveStrength(item, now)
-		if !modules.IsPinned(item) && strength <= policy.DormantThreshold {
-			graceExpiresAt := now.Add(time.Duration(policy.DormantGraceDays) * 24 * time.Hour)
-			if err := s.dao.MarkMemoryDormant(ctx, item.ID, strength, now, graceExpiresAt); err != nil {
-				return err
+			if item.Status == modules.StatusDormant {
+				if item.GraceExpiresAt != nil && !item.GraceExpiresAt.After(now) {
+					if err := s.dao.ExpireDormantMemory(ctx, item.ID, now); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			strength := modules.EffectiveStrength(item, now)
+			if !modules.IsPinned(item) && strength <= policy.DormantThreshold {
+				graceExpiresAt := now.Add(time.Duration(policy.DormantGraceDays) * 24 * time.Hour)
+				if err := s.dao.MarkMemoryDormant(ctx, item.ID, strength, now, graceExpiresAt); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1127,10 +1166,36 @@ func sourceFromWorkingMessage(message modules.WorkingMessage) modules.MemorySour
 		executionID = message.SourceRef
 	}
 	source := newSource(recordID, message.MessageID, executionID, message.Content, message.CreatedAt)
+	if message.Source == "plugin" {
+		source.PluginPPID, _ = message.Metadata["plugin_ppid"].(string)
+	}
 	if message.Source != "" {
 		source.SourceType = message.Source
 	}
 	return source
+}
+
+// applyPluginOrigin 仅在来源唯一时投影到条目；多来源的完整归属留在 sources。
+func applyPluginOrigin(item *modules.MemoryItem, sources []modules.MemorySource) {
+	ppids, executions := make(map[string]bool), make(map[string]bool)
+	for _, source := range sources {
+		if source.PluginPPID != "" {
+			ppids[source.PluginPPID] = true
+		}
+		if source.PluginExecutionID != nil {
+			executions[*source.PluginExecutionID] = true
+		}
+	}
+	if len(ppids) == 1 {
+		for ppid := range ppids {
+			item.PluginPPID = ppid
+		}
+	}
+	if len(executions) == 1 {
+		for id := range executions {
+			item.PluginExecutionID = stringPtr(id)
+		}
+	}
 }
 
 func formationProposalSources(proposal modules.FormationProposal, messages []modules.WorkingMessage) []modules.MemorySource {

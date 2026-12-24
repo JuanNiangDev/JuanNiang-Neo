@@ -862,9 +862,11 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 		return
 	}
 
-	// 技能匹配（基于本组消息原文）+ 本组主消息定位
+	// 技能引用的启用 Prompt 已由静态编译统一注入，这里只标识匹配技能。
+	// 不再按引用 ID 重读正文，避免停用项复活和人格重复注入。
 	var mainMsg string
-	var skillPromptContents []string
+	var matchedSkillNames []string
+	matchedSkills := make(map[string]bool)
 	for _, ev := range events {
 		m := ev.Message
 		uMsg := strings.TrimSpace(m.RawMessage)
@@ -875,15 +877,10 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 			mainMsg = mu // 本组最后一条非空消息即主消息
 		}
 
-		// 技能匹配（批内多条消息时合并收集提示词）
 		if s, ok := h.Skills.Match(uMsg); ok {
-			for _, refID := range s.PromptRefs {
-				if refID == "" {
-					continue
-				}
-				if sp, err := h.Prompt.GetByID(ctx, refID); err == nil {
-					skillPromptContents = append(skillPromptContents, "[Active Skill: "+s.Name+"]\n"+sp.Content)
-				}
+			if !matchedSkills[s.ID] {
+				matchedSkills[s.ID] = true
+				matchedSkillNames = append(matchedSkillNames, s.Name)
 			}
 		}
 	}
@@ -948,18 +945,15 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 	if sessionCtxStr != "" {
 		instructionParts = append(instructionParts, sessionCtxStr)
 	}
-	for _, spc := range skillPromptContents {
-		instructionParts = append(instructionParts, spc)
+	if len(matchedSkillNames) > 0 {
+		instructionParts = append(instructionParts, agentprompt.ManagedContextBlock("active_skills", matchedSkillNames))
 	}
 	// Memory V2 middleware 在这个固定位置写入召回结果；未启用或召回失败时会移除标记。
 	instructionParts = append(instructionParts, memoryContextMarker)
 	if kc := h.buildKnowledgeContext(ctx, combinedUserMsg); kc != "" {
 		instructionParts = append(instructionParts, kc)
 	}
-	// OneBot11 实时上下文补齐机器人掉线或重启期间未进入工作窗口的发言。
-	if obCtx := h.oneBotRecentContext(ctx, msg); obCtx != "" {
-		instructionParts = append(instructionParts, obCtx)
-	}
+	// 近期对话只由 Memory V2 注入，禁止通过平台历史绕过撤销、敏感检查和接收策略。
 	if !agentLite && needsT2ICapability(combinedUserMsg) {
 		instructionParts = append(instructionParts, h.Prompt.BuildT2ICapabilityPrompt())
 	}

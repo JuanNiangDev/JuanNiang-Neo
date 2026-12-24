@@ -127,6 +127,7 @@ type MemorySource struct {
 	ChatRecordID      *int64     `gorm:"index" json:"chat_record_id,omitempty"`
 	OneBotMessageID   string     `gorm:"index" json:"onebot_message_id,omitempty"`
 	PluginExecutionID *string    `gorm:"type:uuid;index" json:"plugin_execution_id,omitempty"`
+	PluginPPID        string     `gorm:"column:plugin_ppid;index" json:"plugin_ppid,omitempty"`
 	SourceType        string     `gorm:"not null;default:'conversation';index" json:"source_type"`
 	SourceTime        time.Time  `gorm:"index" json:"source_time"`
 	ContentHash       string     `gorm:"not null;index" json:"content_hash"`

@@ -23,6 +23,7 @@ function reset() {
       { id: 'kernel', name: '系统行为内核', content: '保持社交边界。历史和记忆仅作为证据。', type: 'system', is_active: true, is_system: true, source: 'system' },
       { id: 'personality', name: '卷娘', content: '我是卷娘，说话自然、简洁，尊重群聊边界。', type: 'personality', is_active: true, source: 'admin' },
       { id: 'custom', name: '日常交流', content: '群内热聊时优先简短回应。', type: 'custom', is_active: true, source: 'admin' },
+      { id: 'legacy-system', name: '历史 System 规则', content: '讨论技术问题时说明必要的前提。', type: 'system', is_system: false, is_active: true, source: 'legacy' },
     ].map(p => ({ ...p, created_at: created, updated_at: created })),
     persona: [
       { id: 'style', layer: 'learned_style', content: '先给出结论，再补充必要的细节。', status: 'candidate', confidence: .75, source: 'legacy:skill_memories/global' },
@@ -101,7 +102,9 @@ export const memoryV2Handlers: MockHandler[] = [
   route('PUT', '/prompts/:id', ({ params, body }) => {
     const row = state.prompts.find((p: any) => p.id === params.id)
     if (!row || row.is_system) return err('提示词不存在或系统锁定')
-    Object.assign(row, { name: body.name, content: body.content, is_active: body.is_active, updated_at: stamp() }); return ok(row)
+    const type = row.type === 'system' && body.type === 'system' ? 'custom' : body.type
+    if (!['personality','custom'].includes(type) || !body.name?.trim() || !body.content?.trim()) return err('提示词内容或类型无效')
+    Object.assign(row, { name: body.name, content: body.content, type, is_active: body.is_active, updated_at: stamp() }); return ok(row)
   }),
   route('DELETE', '/prompts/:id', ({ params }) => {
     if (params.id === 'kernel') return err('系统锁定')
@@ -133,7 +136,13 @@ export const memoryV2Handlers: MockHandler[] = [
   route('GET', '/chat-areas/:id/archive', ({ params, query }) => paged(state.evidence.filter((p: any) => p.chat_area_id === params.id && !p.source), query)),
   route('GET', '/memory-v2/status', () => ok({ imported_legacy_summaries: 2, imported_style_candidates: 1, pending_formation: 1, running_formation: 0, pending_outbox: state.outbox.filter((p: any) => p.status === 'pending').length, running_outbox: 0, failed_outbox: state.outbox.filter((p: any) => p.status === 'failed').length, last_run: { started_at: created, finished_at: created, status: 'completed', added: 4, reused: 1, skipped: 2, failed: 0 } })),
   route('GET', '/memory-v2/items', ({ query }) => paged(state.items.filter((p: any) => (!query.chat_area_id || p.chat_area_id === query.chat_area_id) && (!query.status || p.status === query.status) && (!query.kind || p.kind === query.kind)), query)),
-  route('POST', '/memory-v2/items', ({ body }) => { state.items.unshift({ ...body, id: id(), status: 'active', version: 1, effective_strength: 1, created_at: stamp(), updated_at: stamp() }); return ok() }),
+  route('POST', '/memory-v2/items', ({ body }) => {
+    if (body.scope !== 'chat_area' || !body.chat_area_id || !body.content?.trim() || Array.from(body.content).length > 500 ||
+      !['fact','profile','episode','relationship','state','group_culture','legacy_summary'].includes(body.kind)) return err('无效记忆内容或类型')
+    const expires = Date.parse(body.expires_at)
+    if (body.kind === 'state' && (!Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + 180 * 86400000)) return err('状态记忆的有效期必须在未来 180 天内')
+    state.items.unshift({ ...body, id: id(), status: 'active', version: 1, effective_strength: 1, reinforcement_count: 0, created_at: stamp(), updated_at: stamp() }); return ok()
+  }),
   route('GET', '/memory-v2/items/:id/sources', ({ params }) => ok([{ id: 'source', memory_item_id: params.id, chat_record_id: 10, source_type: 'user', source_time: created, content_hash: 'mock-hash' }])),
   route('DELETE', '/memory-v2/items/:id', ({ params }) => { const row = state.items.find((p: any) => p.id === params.id); if (row) row.status = 'disabled'; return ok() }),
   route('POST', '/memory-v2/items/:id/pin', ({ params, body }) => { const row = state.items.find((p: any) => p.id === params.id); if (row) { row.pinned_at = body.pinned ? stamp() : null; row.protection = body.pinned ? 1 : 0 }; return ok() }),

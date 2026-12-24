@@ -473,6 +473,7 @@ paths:
     get:
       tags: [Memory V2]
       summary: 查询 Memory V2 条目
+      description: 插件 PPID 和执行 ID 同时匹配条目与完整证据链，包括旧版本和多来源条目。
       parameters:
         - {name: chat_area_id, in: query, schema: {type: string}}
         - {name: ppid, in: query, schema: {type: string}}
@@ -488,6 +489,7 @@ paths:
     post:
       tags: [Memory V2]
       summary: 管理员手工新增 ChatArea 记忆
+      description: kind=state 必须提供 expires_at，晚于当前时间且不超过未来 180 天。插件事实槽位按 ChatArea、成员、PPID 和 fact_key 隔离。
       requestBody:
         required: true
         content:
@@ -892,6 +894,7 @@ paths:
     put:
       tags: [Prompt]
       summary: 更新 Prompt
+      description: 锁定内核不可编辑；历史非锁定 System 可以编辑，保存为 Custom。新建或从其他类型改为 System 仍被拒绝。
       parameters:
         - $ref: '#/components/parameters/PathID'
       requestBody:
@@ -3611,7 +3614,7 @@ components:
         grace_expires_at: {type: string, format: date-time, nullable: true}
         plugin_ppid: {type: string}
         plugin_execution_id: {type: string, format: uuid}
-        expires_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time, description: state 类型必填，晚于当前时间且不超过未来 180 天}
         metadata: {type: object, additionalProperties: true}
 
     MemoryV2Policy:
