@@ -23,6 +23,7 @@ import (
 	"JuanNiang-Neo/internal/agent/session"
 	"JuanNiang-Neo/internal/agent/skill"
 	"JuanNiang-Neo/internal/agent/tool"
+	"JuanNiang-Neo/internal/chatarea"
 	"JuanNiang-Neo/internal/core/acl"
 	"JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/imgstore"
@@ -40,6 +41,7 @@ type Service struct {
 	MCPGroup       *mcp.MCPGroup
 	MemoryGroup    *memory.MemoryGroup
 	MemoryV2       *memoryv2.Runtime
+	ChatAreas      *chatarea.Service
 	SessionMgr     *session.SessionManager
 	ToolRegistry   *tool.ToolRegistry
 	SkillEngine    *skill.SkillEngine

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"time"
 
+	"JuanNiang-Neo/internal/chatarea"
 	"JuanNiang-Neo/internal/core/models"
 	"JuanNiang-Neo/internal/memory/modules"
 	"JuanNiang-Neo/internal/pluggin"
@@ -40,7 +41,11 @@ func optionalString(value string) *string {
 }
 
 func (h *HagoCenter) RecordOutput(ctx context.Context, output pluggin.PluginOutput) error {
-	if h.MemoryV2 == nil || h.Session == nil || output.Memory == pluggin.PluginMemoryNone {
+	if h.MemoryV2 == nil || h.Session == nil || output.Memory == pluggin.PluginMemoryNone || chatarea.SensitiveText(output.Content) {
+		return nil
+	}
+	output.Content = chatarea.CleanText(output.Content, 2000)
+	if output.Content == "" {
 		return nil
 	}
 	areaType := models.AreaTypeGroup
@@ -73,22 +78,28 @@ func (h *HagoCenter) RecordOutput(ctx context.Context, output pluggin.PluginOutp
 	sourceRef := output.Execution.ID
 	if output.MessageID != 0 {
 		sourceRef += ":" + strconv.FormatInt(output.MessageID, 10)
+	} else if output.ReceiptID != "" {
+		sourceRef += ":" + output.ReceiptID
 	}
-	record, err := h.Session.AppendRecordWithSource(ctx, area.ID, output.Execution.TriggerUserID, "assistant", output.Content, 0, nil,
+	userID := output.Execution.TriggerUserID
+	if area.ID != output.Execution.TriggerChatAreaID {
+		userID = 0
+	}
+	record, err := h.Session.AppendRecordWithSource(ctx, area.ID, userID, "assistant", output.Content, 0, nil,
 		models.ChatSourcePlugin, sourceRef, metadata)
 	if err != nil {
 		return err
 	}
-	var recordID *int64
-	if record != nil {
-		recordID = &record.ID
+	if record == nil {
+		return nil
 	}
+	recordID := &record.ID
 	return h.MemoryV2.Service.ObservePluginOutput(ctx, modules.ObserveTurnRequest{
 		ChatAreaID: area.ID, ChatRecordID: recordID, AllowFormation: allowExtract,
 		Message: modules.WorkingMessage{
 			Role: "assistant", Content: output.Content, Source: models.ChatSourcePlugin,
 			SourceRef: output.Execution.ID, Name: output.Execution.PluginName,
-			UserID: output.Execution.TriggerUserID, MessageID: messageIDString(output.MessageID),
+			UserID: userID, MessageID: messageIDString(output.MessageID),
 			CreatedAt: time.Now(), Metadata: modules.JSONMap(metadata),
 		},
 	})

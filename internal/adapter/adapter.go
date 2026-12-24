@@ -295,11 +295,15 @@ func (p *Adapter) SyncConfig(ctx context.Context, conf Config) error {
 }
 
 func (p *Adapter) call(action string, params map[string]any) (*APIResponse, error) {
+	return p.callContext(context.Background(), action, params)
+}
+
+func (p *Adapter) callContext(ctx context.Context, action string, params map[string]any) (*APIResponse, error) {
 	p.mu.RLock()
 	server := p.server
 	p.mu.RUnlock()
 	if server == nil {
 		return nil, fmt.Errorf("adapter 未启动")
 	}
-	return server.callAPI(action, params)
+	return server.callAPIContext(ctx, action, params)
 }

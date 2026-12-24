@@ -27,6 +27,7 @@ import (
 	"JuanNiang-Neo/internal/agent/skill"
 	"JuanNiang-Neo/internal/agent/stats"
 	"JuanNiang-Neo/internal/agent/tool"
+	"JuanNiang-Neo/internal/chatarea"
 	"JuanNiang-Neo/internal/core/acl"
 	"JuanNiang-Neo/internal/core/cache"
 	"JuanNiang-Neo/internal/core/dao"
@@ -50,6 +51,7 @@ type HagoCenter struct {
 	MCP            *mcp.MCPGroup
 	Memory         *memory.MemoryGroup
 	MemoryV2       *memoryv2.Runtime
+	ChatAreas      *chatarea.Service
 	Prompt         *prompt.PromptManager
 	Session        *session.SessionManager
 	Tools          *tool.ToolRegistry
@@ -465,7 +467,7 @@ func (h *HagoCenter) buildEinoAgent(ctx context.Context) error {
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name:        "juan-niang-neo",
 		Description: "QQ 群聊 AI 助手",
-		Model:       modelAdapter,
+		Model:       provider.NewEinoModelAdapter(llm).WithUsageObserver(observeAgentUsage),
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
 				Tools: einoBaseTools,

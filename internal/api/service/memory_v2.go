@@ -151,29 +151,12 @@ func (s *Service) ListUserMemoryV2Items(ctx context.Context, c *app.RequestConte
 }
 
 func (s *Service) ForgetMemoryV2Evidence(ctx context.Context, c *app.RequestContext) {
-	if s.memoryV2Unavailable(c) {
-		return
-	}
 	recordID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || recordID <= 0 {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.BindJSONErr, dto.ErrorDetail{ErrorDetail: "invalid chat record id"}))
+		areaBadRequest(c, "invalid chat record id")
 		return
 	}
-	if s.DAO == nil || s.DAO.ChatRecord == nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: "chat record dao unavailable"}))
-		return
-	}
-	reason := string(c.Query("reason"))
-	if err := s.DAO.ChatRecord.ForgetEvidence(ctx, recordID, 0, reason); err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-	revoked, err := s.MemoryV2.Service.RevokeChatRecordSources(ctx, recordID, 0, reason)
-	if err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, map[string]any{"revoked_sources": revoked}))
+	s.forgetEvidence(ctx, c, recordID)
 }
 
 func (s *Service) GetMemoryV2Policy(ctx context.Context, c *app.RequestContext) {

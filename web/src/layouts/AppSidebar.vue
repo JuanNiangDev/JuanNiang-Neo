@@ -94,7 +94,6 @@ const navGroups = [
       { title: 'Prompts', icon: 'mdi-text-box-edit-outline', to: '/prompts' },
       { title: 'Skills', icon: 'mdi-lightning-bolt', to: '/skills' },
       { title: 'Tools', icon: 'mdi-tools', to: '/tools' },
-      { title: 'Sessions', icon: 'mdi-chat-processing-outline', to: '/sessions' },
       { title: 'Memory', icon: 'mdi-memory', to: '/memory' },
       { title: 'Agent Memory V2', icon: 'mdi-head-snowflake-outline', to: '/memory-v2' },
       { title: '知识库', icon: 'mdi-book-open-variant', to: '/knowledge' },
@@ -113,8 +112,7 @@ const navGroups = [
     title: '数据与安全',
     icon: 'mdi-shield-account-outline',
     items: [
-      { title: 'Chat Areas', icon: 'mdi-forum-outline', to: '/chat-areas' },
-      { title: 'Chat Records', icon: 'mdi-message-text-outline', to: '/chat-records' },
+      { title: '聊天区域', icon: 'mdi-forum-outline', to: '/chat-areas' },
       { title: '黑名单', icon: 'mdi-shield-account-outline', to: '/acl' },
     ],
   },

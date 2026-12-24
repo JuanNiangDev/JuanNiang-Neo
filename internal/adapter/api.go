@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -146,7 +147,12 @@ func (p *Adapter) GetLoginInfo() (*LoginInfo, error) {
 
 // GetStrangerInfo 获取陌生人信息。
 func (p *Adapter) GetStrangerInfo(userID int64) (*StrangerInfo, error) {
-	return callAndParse[StrangerInfo](p, "get_stranger_info", map[string]any{"user_id": userID})
+	return p.GetStrangerInfoContext(context.Background(), userID)
+}
+
+// GetStrangerInfoContext 按调用方期限查询私聊对象。
+func (p *Adapter) GetStrangerInfoContext(ctx context.Context, userID int64) (*StrangerInfo, error) {
+	return callAndParseContext[StrangerInfo](ctx, p, "get_stranger_info", map[string]any{"user_id": userID})
 }
 
 // GetFriendList 获取好友列表。
@@ -160,7 +166,12 @@ func (p *Adapter) GetFriendList() ([]FriendInfo, error) {
 
 // GetGroupInfo 获取群信息。
 func (p *Adapter) GetGroupInfo(groupID int64) (*GroupInfo, error) {
-	return callAndParse[GroupInfo](p, "get_group_info", map[string]any{"group_id": groupID})
+	return p.GetGroupInfoContext(context.Background(), groupID)
+}
+
+// GetGroupInfoContext 按调用方期限查询群聊。
+func (p *Adapter) GetGroupInfoContext(ctx context.Context, groupID int64) (*GroupInfo, error) {
+	return callAndParseContext[GroupInfo](ctx, p, "get_group_info", map[string]any{"group_id": groupID})
 }
 
 // GetGroupList 获取群列表。
@@ -539,7 +550,11 @@ func (p *Adapter) resolveImageAssets(msg any) any {
 
 // callAndParse 调用 API 并解析单个对象响应。
 func callAndParse[T any](p *Adapter, action string, params map[string]any) (*T, error) {
-	rsp, err := p.call(action, params)
+	return callAndParseContext[T](context.Background(), p, action, params)
+}
+
+func callAndParseContext[T any](ctx context.Context, p *Adapter, action string, params map[string]any) (*T, error) {
+	rsp, err := p.callContext(ctx, action, params)
 	if err != nil {
 		return nil, err
 	}

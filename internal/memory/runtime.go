@@ -14,6 +14,7 @@ import (
 
 	"JuanNiang-Neo/infrastructure/postgres"
 	corecache "JuanNiang-Neo/internal/core/cache"
+	"JuanNiang-Neo/internal/core/models"
 	"JuanNiang-Neo/internal/logging"
 	memcache "JuanNiang-Neo/internal/memory/cache"
 	"JuanNiang-Neo/internal/memory/dao"
@@ -89,6 +90,7 @@ func CreateRuntime(opts ...Option) (*Runtime, error) {
 	if o.cache != nil {
 		working = memcache.NewStore(o.cache)
 	}
+	o.conf.CheckWorkingEvidence = db.Migrator().HasTable(&models.ChatRecord{})
 	svc := service.NewService(d, working, o.formation, o.indexer, o.conf)
 	svc.Start()
 	rt := &Runtime{Service: svc, db: db, ownDB: ownDB}
@@ -120,4 +122,9 @@ func ReleaseRuntime() error {
 		return nil
 	}
 	return defaultRuntime.ReleaseRuntime()
+}
+
+// ForgetEvidence 允许关闭 Memory V2 时撤销审计和已有的派生记忆。
+func ForgetEvidence(ctx context.Context, db *gorm.DB, recordID, actor int64, reason string) (int64, error) {
+	return dao.NewDao(db).ForgetEvidence(ctx, recordID, actor, reason)
 }

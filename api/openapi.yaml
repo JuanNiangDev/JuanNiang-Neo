@@ -1316,6 +1316,7 @@ paths:
   # ============================================================
   /chat-records/{chatAreaID}:
     get:
+      deprecated: true
       tags: [ChatRecord]
       summary: 分页查询聊天记录
       description: 分页查询指定 ChatArea 的聊天记录，支持按 role 过滤。
@@ -1354,6 +1355,7 @@ paths:
 
   /chat-records/{chatAreaID}/token-usage:
     get:
+      deprecated: true
       tags: [ChatRecord]
       summary: 获取 ChatArea Token 用量
       description: 获取指定 ChatArea 的会话 Token 用量（实际返回 Session 信息）。
@@ -1394,6 +1396,213 @@ paths:
                         type: array
                         items:
                           $ref: '#/components/schemas/ChatAreaResp'
+
+  /chat-areas/{id}/session:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 读取区域 Session 快照
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaSessionSnapshot'
+
+  /chat-areas/{id}/session/refresh:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    post:
+      tags: [ChatArea]
+      summary: 向 OneBot11 刷新 Session 快照
+      description: 适配器不可用时保留上次成功快照，并返回失败状态与尝试时间。
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaSessionSnapshot'
+
+  /chat-areas/{id}/statistics:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 查询每日 Token、发言数与群成员榜
+      description: 日期按 Asia/Shanghai 计算。采集开始日前数值为 null，采集期内无活动日期为 0。
+      parameters:
+        - name: days
+          in: query
+          schema: { type: integer, enum: [7, 30, 90], default: 30 }
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaStatistics'
+
+  /chat-areas/{id}/word-cloud:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 查询区域词云
+      description: 最多返回 80 个词，每个词在选定范围内至少出现于 3 条不同消息。
+      parameters:
+        - name: days
+          in: query
+          schema: { type: integer, enum: [7, 30, 90], default: 30 }
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaWordCloud'
+
+  /chat-areas/{id}/interactions:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 查询 Agent 和插件交互
+      description: from 包含边界，through 排除边界。按开始时间倒序返回。
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: kind
+          in: query
+          schema: { type: string, enum: [agent, plugin] }
+        - name: status
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: through
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaInteractionList'
+
+  /chat-areas/{id}/interactions/{interactionID}:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 读取区域交互与关联证据
+      description: 仅返回由路径 ChatArea 授权的投影。媒体以类型摘要表示。
+      parameters:
+        - name: interactionID
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaInteractionDetail'
+
+  /chat-areas/{id}/archive:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 浏览切换前的逐消息归档
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: role
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatRecordListResp'
+
+  /chat-areas/{id}/evidence/{recordID}/forget:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    post:
+      tags: [ChatArea]
+      summary: 撤销本区域原文证据和派生记忆
+      parameters:
+        - name: recordID
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: reason
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaRevocation'
 
   # ============================================================
   # Overview
@@ -2977,6 +3186,107 @@ components:
       description: 插件目录名（非 UUID）
 
   schemas:
+    ChatAreaSessionSnapshot:
+      type: object
+      properties:
+        chat_area_id: { type: string, format: uuid }
+        area_type: { type: string, enum: [group, private] }
+        target_id: { type: integer, format: int64 }
+        token_usage: { type: integer, format: int64 }
+        metadata:
+          type: object
+          additionalProperties: true
+          description: 群快照含群名称、群号、成员数和容量。私聊快照含 QQ 号和昵称。
+        refreshed_at: { type: string, format: date-time }
+        refresh_attempt_at: { type: string, format: date-time }
+        refresh_failed: { type: boolean }
+    ChatAreaStatistics:
+      type: object
+      properties:
+        started_at: { type: string, format: date-time }
+        days:
+          type: array
+          items:
+            type: object
+            properties:
+              date: { type: string, format: date }
+              tokens: { type: integer, format: int64, nullable: true }
+              messages: { type: integer, format: int64, nullable: true }
+        top_members:
+          type: array
+          description: 群聊返回按发言数降序、同分按 QQ 升序的前 10 名。私聊返回空数组。
+          items:
+            type: object
+            properties:
+              user_id: { type: integer, format: int64 }
+              name: { type: string }
+              messages: { type: integer, format: int64 }
+    ChatAreaWordCloud:
+      type: object
+      properties:
+        started_at: { type: string, format: date-time }
+        words:
+          type: array
+          items:
+            type: object
+            properties:
+              word: { type: string }
+              count: { type: integer, format: int64 }
+    ChatAreaInteraction:
+      type: object
+      properties:
+        chat_area_id: { type: string, format: uuid }
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [agent, plugin] }
+        status:
+          type: string
+          enum: [running, completed, failed, timeout, denied, blocked, silent, partial, delivery_failed]
+        user_id: { type: integer, format: int64 }
+        entry: { type: string }
+        plugin_name: { type: string }
+        plugin_version: { type: string }
+        plugin_ppid: { type: string }
+        token_count: { type: integer, format: int64 }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+    ChatAreaInteractionList:
+      type: object
+      properties:
+        total: { type: integer, format: int64 }
+        list:
+          type: array
+          items: { $ref: '#/components/schemas/ChatAreaInteraction' }
+    ChatAreaInteractionDetail:
+      allOf:
+        - $ref: '#/components/schemas/ChatAreaInteraction'
+        - type: object
+          properties:
+            events:
+              type: array
+              items: { $ref: '#/components/schemas/ChatAreaInteractionEvent' }
+    ChatAreaInteractionEvent:
+      type: object
+      properties:
+        kind: { type: string, enum: [input, tool, execution, delivery] }
+        status: { type: string }
+        name: { type: string }
+        call_id: { type: string }
+        execution_id: { type: string, format: uuid }
+        parent_execution_id: { type: string, format: uuid }
+        target_type: { type: string }
+        target_id: { type: integer, format: int64 }
+        message_id: { type: integer, format: int64 }
+        record_id: { type: integer, format: int64 }
+        arguments: { type: string }
+        result: { type: string }
+        content: { type: string }
+        forgotten: { type: boolean }
+        redacted: { type: boolean }
+        created_at: { type: string, format: date-time }
+    ChatAreaRevocation:
+      type: object
+      properties:
+        revoked_sources: { type: integer, format: int64 }
     # ---------- 通用 ----------
     FinalResponse:
       type: object
@@ -3712,6 +4022,7 @@ components:
     ChatRecordResp:
       type: object
       properties:
+        forgotten_at: { type: string, format: date-time }
         id:
           type: integer
           format: int64

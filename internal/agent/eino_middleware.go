@@ -3,11 +3,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"JuanNiang-Neo/internal/adapter"
+	"JuanNiang-Neo/internal/agent/tool"
 	"JuanNiang-Neo/internal/memory/modules"
 
 	"github.com/cloudwego/eino/adk"
@@ -98,10 +101,8 @@ type MsgSessionCtx struct {
 	ChatAreaID         string // Memory V2 namespace 所属 ChatArea
 	MemoryQuery        string // 当前批次归一化查询
 
-	// PermDenied 工具权限被拒原因（非空=本轮已有 admin_only 工具被拒绝）。
-	// 设置后：后续所有工具调用被短路，且最终回复固定为权限说明，
-	// 防止 LLM 无视拒绝结果编造"已执行"。
-	PermDenied string
+	permissionDenied atomic.Bool
+	Audit            *agentInteraction
 }
 
 // MemoryContextMiddleware 在 JuanNiangMiddleware 完成基础指令和工具权限装配后，
@@ -218,6 +219,8 @@ func isAdminToolCallAllowed(adminOnly bool, toolName, argsJSON string, userID in
 // 注：ACL 只管理聊天黑名单，工具调用不再受 ACL 限制；"仅管理员"工具的权限由
 // 本处基于当前消息发送者 + Admins 列表做强制校验（防提示词注入诱导对第三方
 // 执行敏感操作；机器人自主禁言/踢出当前对话者本人属于自防御，予以放行）。
+const permissionDeniedReply = "该操作仅限管理员执行，已被系统拒绝，未执行任何操作。请如实告知用户没有权限。"
+
 func (m *JuanNiangMiddleware) WrapInvokableToolCall(
 	ctx context.Context,
 	endpoint adk.InvokableToolCallEndpoint,
@@ -229,10 +232,18 @@ func (m *JuanNiangMiddleware) WrapInvokableToolCall(
 		log.Info("Eino tool call", "tool", toolName, "call_id", tCtx.CallID, "args_len", len(argsJSON))
 
 		sc := GetMsgSessionCtx(ctx)
+		status, summary := "completed", ""
+		if sc != nil && sc.Audit != nil {
+			defer func() {
+				auditArgs, auditResult := toolAuditText(sc.Msg, toolName, argsJSON, summary)
+				sc.Audit.captureTool(tCtx.CallID, toolName, auditArgs, status, auditResult)
+			}()
+		}
 
 		// 本轮已有工具被权限拒绝：短路所有后续工具调用，
 		// 防止 LLM 改用其它工具（如 send_group_msg）补发"已执行"的假消息
-		if sc != nil && sc.PermDenied != "" {
+		if sc != nil && sc.permissionDenied.Load() {
+			status = "denied"
 			log.Info("权限已拒绝，短路后续工具调用", "tool", toolName)
 			return "操作已被系统拒绝，无需继续调用工具。", nil
 		}
@@ -240,12 +251,12 @@ func (m *JuanNiangMiddleware) WrapInvokableToolCall(
 		// 仅管理员工具权限校验：admin_only 开启的工具只允许管理员调用；
 		// 非管理员例外：工具目标是调用者本人（自防御/自处理，如机器人禁言骂它的人）时放行
 		if !isAdminToolCallAllowed(m.h.isToolAdminOnly(toolName), toolName, argsJSON, msgUserID(ctx), msgAdmins(ctx)) {
-			permMsg := "该操作仅限管理员执行，已被系统拒绝，未执行任何操作。请如实告知用户没有权限。"
+			status = "denied"
 			if sc != nil {
-				sc.PermDenied = permMsg
+				sc.permissionDenied.Store(true)
 			}
 			log.Warn("仅管理员工具被非管理员调用，已拒绝", "tool", toolName, "user_id", msgUserID(ctx))
-			return permMsg, nil
+			return permissionDeniedReply, nil
 		}
 
 		// 更新活跃循环的当前工具（供 Web 监控页展示）
@@ -254,12 +265,17 @@ func (m *JuanNiangMiddleware) WrapInvokableToolCall(
 		}
 
 		// --- 直接执行（所有工具前台同步执行）---
-		result, err := endpoint(ctx, argsJSON, opts...)
+		result, err := endpoint(tool.WithSendToolCall(ctx, tCtx.CallID), argsJSON, opts...)
 		if err != nil {
+			status = "failed"
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				status = "timeout"
+			}
 			log.Error("工具执行失败", "tool", toolName, "err", err)
 			return fmt.Sprintf("工具执行失败: %s", err.Error()), nil
 		}
 
+		summary = result
 		log.Info("工具执行完成", "tool", toolName, "result_len", len(result))
 		return result, nil
 	}
@@ -281,4 +297,26 @@ func msgAdmins(ctx context.Context) []string {
 		return sc.Admins
 	}
 	return nil
+}
+
+// 发送工具的正文只以实际投递回执和证据呈现，避免在来源会话重复保存。
+func toolAuditText(msg *adapter.MessageEvent, name, args, result string) (string, string) {
+	if strings.HasPrefix(name, "send_") || name == "text_to_image" {
+		return "", ""
+	}
+	if msg == nil {
+		return "", ""
+	}
+	var target struct {
+		GroupID tool.FlexInt64 `json:"group_id"`
+		UserID  tool.FlexInt64 `json:"user_id"`
+	}
+	if json.Unmarshal([]byte(args), &target) != nil {
+		return "", ""
+	}
+	if (target.GroupID != 0 && (msg.MessageType != "group" || int64(target.GroupID) != msg.GroupID)) ||
+		(target.UserID != 0 && int64(target.UserID) != msg.UserID) {
+		return "", ""
+	}
+	return args, result
 }

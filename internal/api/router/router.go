@@ -138,6 +138,14 @@ func RegisterRoutes(h *server.Hertz, svc *service.Service) {
 
 	// Chat Areas
 	api.GET("/chat-areas", auth, svc.GetChatAreas)
+	api.GET("/chat-areas/:id/session", auth, svc.GetAreaSession)
+	api.POST("/chat-areas/:id/session/refresh", auth, svc.RefreshAreaSession)
+	api.GET("/chat-areas/:id/statistics", auth, svc.GetAreaStatistics)
+	api.GET("/chat-areas/:id/word-cloud", auth, svc.GetAreaWordCloud)
+	api.GET("/chat-areas/:id/interactions", auth, svc.ListAreaInteractions)
+	api.GET("/chat-areas/:id/interactions/:interactionID", auth, svc.GetAreaInteraction)
+	api.GET("/chat-areas/:id/archive", auth, svc.GetAreaArchive)
+	api.POST("/chat-areas/:id/evidence/:recordID/forget", auth, svc.ForgetAreaEvidence)
 
 	// Health
 	h.GET("/health", func(ctx context.Context, c *app.RequestContext) {

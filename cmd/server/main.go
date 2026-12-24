@@ -35,6 +35,7 @@ import (
 	"JuanNiang-Neo/internal/api/engine"
 	"JuanNiang-Neo/internal/api/middleware"
 	"JuanNiang-Neo/internal/api/service"
+	"JuanNiang-Neo/internal/chatarea"
 	"JuanNiang-Neo/internal/core"
 	"JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/imgstore"
@@ -246,7 +247,18 @@ func main() {
 		log.Info("群消息/回复统计已启用（Loki+Promtail）", "path", env("STATS_PATH", devCfg.Stats.Path))
 	}
 
+	areaRuntime, err := chatarea.CreateRuntime(ctx, chatarea.WithDB(db), chatarea.WithAdapter(adapterProv))
+	if err != nil {
+		log.Error("ChatArea 初始化失败", "err", err)
+		os.Exit(1)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		chatarea.ReportFailure("shutdown", areaRuntime.Release(closeCtx))
+	}()
 	hago := agent.NewHagoCenter()
+	hago.ChatAreas = areaRuntime.Service
 	if err := hago.Init(ctx, agent.Config{
 		Adapter:        adapterProv,
 		WebhookAdapter: webhookAdapter,
@@ -283,6 +295,7 @@ func main() {
 		hago,
 	)
 	pluginEngine.SetMemorySink(hago)
+	pluginEngine.SetAuditSink(hago)
 	if err := pluginEngine.LoadAll(); err != nil {
 		log.Error("插件加载失败", "err", err)
 	}
@@ -348,6 +361,7 @@ func main() {
 	svc.MCPGroup = hago.MCP
 	svc.MemoryGroup = hago.Memory
 	svc.MemoryV2 = hago.MemoryV2
+	svc.ChatAreas = areaRuntime.Service
 	svc.SessionMgr = hago.Session
 	svc.ToolRegistry = hago.Tools
 	svc.SkillEngine = hago.Skills
@@ -405,6 +419,9 @@ func main() {
 			}
 			if n, err := coreInst.DAO.ChatArea.Count(ictx); err == nil {
 				m["chat_areas"] = float64(n)
+			}
+			if n, err := areaRuntime.Service.CountUnfinished(ictx, time.Now().Add(-15*time.Minute)); err == nil {
+				m["chatarea_unfinished_interactions"] = float64(n)
 			}
 			if list, err := coreInst.DAO.Session.List(ictx); err == nil {
 				m["sessions"] = float64(len(list))

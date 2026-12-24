@@ -5,6 +5,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"JuanNiang-Neo/internal/adapter"
@@ -38,18 +39,22 @@ func (c PluginMemoryConfig) normalized() PluginMemoryConfig {
 
 // PluginExecutionContext 在插件回调、异步任务和发送 goroutine 之间按值传播。
 type PluginExecutionContext struct {
-	ID                string
-	PluginPPID        string
-	PluginName        string
-	PluginVersion     string
-	TriggerChatAreaID string
-	TriggerUserID     int64
-	TriggerMessageID  int64
-	Entry             string
-	ParentExecutionID string
-	Status            string
-	StartedAt         time.Time
-	FinishedAt        *time.Time
+	ID                 string
+	PluginPPID         string
+	PluginName         string
+	PluginVersion      string
+	TriggerChatAreaID  string
+	TriggerUserID      int64
+	TriggerMessageID   int64
+	Entry              string
+	ParentExecutionID  string
+	AuditRootID        string
+	AuditRootEntry     string
+	AuditRootStartedAt time.Time
+	audit              *pluginAuditLifecycle
+	Status             string
+	StartedAt          time.Time
+	FinishedAt         *time.Time
 	// OutputMemory is an execution-local reply override. It is intentionally not
 	// persisted as execution metadata; each emitted output still carries its own
 	// resolved Memory policy.
@@ -62,6 +67,7 @@ type PluginOutput struct {
 	MessageType  string
 	TargetID     int64
 	MessageID    int64
+	ReceiptID    string
 	SendKind     string
 	Content      string
 	Memory       string
@@ -85,6 +91,14 @@ type PluginMemorySink interface {
 	ProposeMemory(ctx context.Context, proposal PluginMemoryProposal) error
 }
 
+// PluginAuditSink 持有独立的交互审计管线。
+type PluginAuditSink interface {
+	AuditPluginExecution(PluginExecutionContext, *EventData)
+	AuditPluginOutput(OutboundEvent, string)
+}
+
+func (pe *PluginEngine) SetAuditSink(sink PluginAuditSink) { pe.auditSink = sink }
+
 func (pe *PluginEngine) SetMemorySink(sink PluginMemorySink) { pe.memorySink = sink }
 
 func (pe *PluginEngine) beginExecution(p *LoadedPlugin, event EventData, entry string) PluginExecutionContext {
@@ -102,8 +116,27 @@ func (pe *PluginEngine) beginExecutionWithParent(p *LoadedPlugin, event EventDat
 		PluginVersion: p.Manifest.Version, TriggerUserID: event.UserID, TriggerMessageID: event.MessageID,
 		Entry: entry, ParentExecutionID: parentID, Status: "running", StartedAt: now,
 	}
-	if pe.agentOp != nil {
+	exec.AuditRootID, exec.AuditRootEntry, exec.AuditRootStartedAt = exec.ID, exec.Entry, now
+	if entry == "async_callback" && parentID != "" && p.currentExecution.ID == parentID {
+		parent := p.currentExecution
+		exec.AuditRootID, exec.AuditRootEntry, exec.AuditRootStartedAt = parent.AuditRootID, parent.AuditRootEntry, parent.AuditRootStartedAt
+		exec.audit = parent.audit
+	}
+	if event.PostType == "cronjob" || event.PostType == "webhook" || event.PostType == "outbound" {
+		exec.TriggerUserID = 0
+	}
+	if pe.agentOp != nil && (event.GroupID > 0 || (event.MessageType == "private" && event.UserID > 0)) {
 		exec.TriggerChatAreaID = pe.agentOp.GetChatAreaID(event.UserID, event.GroupID, event.MessageType)
+	}
+	if pe.auditSink != nil {
+		if exec.audit == nil {
+			exec.audit = &pluginAuditLifecycle{root: exec, trigger: EventData{PostType: event.PostType, RawMessage: event.RawMessage}}
+		}
+		if entry != "on_message" && entry != "async_callback" && entry != "on_outbound_message" {
+			pe.activateAudit(exec)
+		} else if entry == "async_callback" && exec.audit.isActive() {
+			pe.auditSink.AuditPluginExecution(exec, &event)
+		}
 	}
 	if pe.memorySink != nil {
 		_ = pe.memorySink.RecordExecution(context.Background(), exec)
@@ -112,13 +145,62 @@ func (pe *PluginEngine) beginExecutionWithParent(p *LoadedPlugin, event EventDat
 }
 
 func (pe *PluginEngine) finishExecution(exec PluginExecutionContext, status string) {
-	if exec.ID == "" || pe.memorySink == nil {
+	if exec.ID == "" {
 		return
 	}
 	now := time.Now()
 	exec.Status = status
 	exec.FinishedAt = &now
-	_ = pe.memorySink.RecordExecution(context.Background(), exec)
+	if pe.auditSink != nil && exec.audit != nil {
+		if status == "failed" {
+			pe.activateAudit(exec)
+		}
+		exec.audit.mu.Lock()
+		if exec.ID == exec.AuditRootID {
+			exec.audit.finished = &exec
+		}
+		active := exec.audit.active
+		exec.audit.mu.Unlock()
+		if active {
+			pe.auditSink.AuditPluginExecution(exec, nil)
+		}
+	}
+	if pe.memorySink != nil {
+		_ = pe.memorySink.RecordExecution(context.Background(), exec)
+	}
+}
+
+// pluginAuditLifecycle 只在钩子处理操作、发生错误或发送消息后提升旁听回调为审计交互。
+type pluginAuditLifecycle struct {
+	mu       sync.Mutex
+	active   bool
+	root     PluginExecutionContext
+	trigger  EventData
+	finished *PluginExecutionContext
+}
+
+func (a *pluginAuditLifecycle) isActive() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.active
+}
+
+func (pe *PluginEngine) activateAudit(exec PluginExecutionContext) {
+	a := exec.audit
+	if pe.auditSink == nil || a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.active {
+		return
+	}
+	pe.auditSink.AuditPluginExecution(a.root, &a.trigger)
+	a.active = true
+	a.trigger = EventData{}
+	if a.finished != nil {
+		pe.auditSink.AuditPluginExecution(*a.finished, nil)
+	}
 }
 
 func (pe *PluginEngine) executionForSend(L *lua.LState, pluginName string) PluginExecutionContext {
@@ -172,6 +254,10 @@ func safePluginOutputSummary(ev OutboundEvent) string {
 	var parts []string
 	switch msg := ev.Msg.(type) {
 	case string:
+		if adapter.HasCQCode(msg) {
+			ev.Msg = adapter.ParseCQCodes(msg)
+			return safePluginOutputSummary(ev)
+		}
 		parts = append(parts, msg)
 	case []adapter.Segment:
 		for _, seg := range msg {
@@ -182,8 +268,10 @@ func safePluginOutputSummary(ev OutboundEvent) string {
 				}
 			case "image":
 				parts = append(parts, "[图片]")
-			case "face":
+			case "face", "mface":
 				parts = append(parts, "[表情]")
+			case "record", "video", "file", "forward":
+				parts = append(parts, "[媒体]")
 			}
 		}
 	}

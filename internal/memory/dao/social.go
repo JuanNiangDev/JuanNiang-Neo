@@ -2,8 +2,11 @@ package dao
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"time"
 
+	"JuanNiang-Neo/internal/core/models"
 	"JuanNiang-Neo/internal/memory/modules"
 
 	"github.com/google/uuid"
@@ -139,10 +142,22 @@ func (d *Dao) CorrectMemory(ctx context.Context, oldID, content string, source m
 // memories. Memories with remaining independent evidence survive at lower
 // confidence; memories with no evidence leave recall and RAG immediately.
 func (d *Dao) RevokeChatRecordSources(ctx context.Context, recordID int64, actorUserID int64, reason string) (int64, error) {
+	return d.revokeChatRecordSources(ctx, recordID, nil, actorUserID, reason)
+}
+
+func (d *Dao) revokeChatRecordSources(ctx context.Context, recordID int64, record *models.ChatRecord, actorUserID int64, reason string) (int64, error) {
 	var revoked int64
 	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var sources []modules.MemorySource
-		if err := tx.Where("chat_record_id = ? AND revoked_at IS NULL", recordID).Find(&sources).Error; err != nil {
+		query := tx.Where("revoked_at IS NULL")
+		if record != nil && record.Source == models.ChatSourceUser && record.SourceRef != "" {
+			// V2 的旧旁听观察可能只有 OneBot ID。绑定范围必须由该证据的 ChatArea 限定。
+			withinArea := tx.Model(&modules.MemoryItem{}).Select("id").Where("chat_area_id = ?", record.ChatAreaID)
+			query = query.Where("(chat_record_id = ? OR (chat_record_id IS NULL AND source_type = 'user' AND one_bot_message_id = ? AND memory_item_id IN (?)))", recordID, record.SourceRef, withinArea)
+		} else {
+			query = query.Where("chat_record_id = ?", recordID)
+		}
+		if err := query.Find(&sources).Error; err != nil {
 			return err
 		}
 		if len(sources) == 0 {
@@ -153,6 +168,13 @@ func (d *Dao) RevokeChatRecordSources(ctx context.Context, recordID int64, actor
 		for _, source := range sources {
 			ids = append(ids, source.ID)
 			itemSet[source.MemoryItemID] = struct{}{}
+		}
+		// 同一条记忆的多个来源可能同时被撤销，按条目串行判断剩余来源数。
+		items := slices.Sorted(maps.Keys(itemSet))
+		var locked []modules.MemoryItem
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").
+			Where("id IN ?", items).Order("id ASC").Find(&locked).Error; err != nil {
+			return err
 		}
 		now := time.Now()
 		var actor *int64
@@ -166,7 +188,7 @@ func (d *Dao) RevokeChatRecordSources(ctx context.Context, recordID int64, actor
 			return result.Error
 		}
 		revoked = result.RowsAffected
-		for itemID := range itemSet {
+		for _, itemID := range items {
 			var remaining int64
 			if err := tx.Model(&modules.MemorySource{}).
 				Where("memory_item_id = ? AND revoked_at IS NULL", itemID).Count(&remaining).Error; err != nil {

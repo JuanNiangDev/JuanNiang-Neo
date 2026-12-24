@@ -1,11 +1,11 @@
 <template>
   <div>
-    <div class="page-header">
+    <div v-if="!areaId" class="page-header">
       <div class="page-title">Agent Memory V2</div>
       <div class="page-subtitle">按 ChatArea 管理原子记忆、策略、人格与 RAG outbox</div>
     </div>
 
-    <v-card rounded="lg" elevation="1" class="pa-4 mb-4">
+    <v-card v-if="!areaId" rounded="lg" elevation="1" class="pa-4 mb-4">
       <v-row dense align="center">
         <v-col cols="12" md="8">
           <v-select v-model="chatAreaId" :items="chatAreaItems" item-title="label" item-value="value" label="ChatArea" density="compact" hide-details />
@@ -21,6 +21,7 @@
       </div>
     </v-card>
 
+    <v-progress-linear v-if="areaId && loading" indeterminate class="mb-3" />
     <v-card v-if="chatAreaId" rounded="lg" elevation="1" class="mb-4">
       <v-card-title>ChatArea 策略</v-card-title>
       <v-card-text>
@@ -65,7 +66,7 @@
           <v-col cols="12" md="3"><v-text-field v-model="draft.content" label="内容（最多 500 字）" /></v-col>
           <v-col cols="12" md="2"><v-btn block color="primary" @click="addItem">新增</v-btn></v-col>
         </v-row>
-        <v-row dense class="mb-3">
+        <v-row v-if="!areaId" dense class="mb-3">
           <v-col cols="12" md="3"><v-text-field v-model.number="evidenceRecordId" clearable label="ChatRecord 证据 ID" type="number" hide-details /></v-col>
           <v-col cols="12" md="7"><v-text-field v-model="evidenceForgetReason" label="遗忘原因（审计）" hide-details /></v-col>
           <v-col cols="12" md="2"><v-btn block variant="tonal" color="warning" :disabled="!evidenceRecordId" @click="forgetEvidence">撤销原文证据</v-btn></v-col>
@@ -92,7 +93,7 @@
       </v-card-text>
     </v-card>
 
-    <v-card rounded="lg" elevation="1" class="mb-4">
+    <v-card v-if="!areaId" rounded="lg" elevation="1" class="mb-4">
       <v-card-title>单插件记忆策略</v-card-title>
       <v-card-text>
         <v-row dense>
@@ -116,7 +117,7 @@
       </v-card-text>
     </v-card>
 
-    <v-card rounded="lg" elevation="1" class="mb-4">
+    <v-card v-if="!areaId" rounded="lg" elevation="1" class="mb-4">
       <v-card-title>近期插件执行</v-card-title>
       <v-card-text>
         <v-table density="compact">
@@ -134,7 +135,7 @@
       </v-card-text>
     </v-card>
 
-    <v-row>
+    <v-row v-if="!areaId">
       <v-col cols="12" md="7">
         <v-card rounded="lg" elevation="1">
           <v-card-title>核心人格 / 表达风格</v-card-title>
@@ -169,9 +170,10 @@ import { onMounted, ref } from 'vue'
 import { chatAreaApi, memoryV2Api, type ChatAreaResp, type MemoryV2Item, type MemoryV2Policy, type PersonaV2Item, type PluginMemoryV2Policy } from '@/api'
 import { useToastStore } from '@/stores/toast'
 
+const props = defineProps<{ areaId?: string }>()
 const toast = useToastStore()
 const loading = ref(false)
-const chatAreaId = ref('')
+const chatAreaId = ref(props.areaId || '')
 const chatAreaItems = ref<{label: string; value: string}[]>([])
 const items = ref<MemoryV2Item[]>([])
 const persona = ref<PersonaV2Item[]>([])
@@ -204,6 +206,11 @@ async function refresh() {
   if (!chatAreaId.value) return
   loading.value = true
   try {
+    if (props.areaId) {
+      const [response] = await Promise.all([memoryV2Api.getPolicy(chatAreaId.value), loadItems()])
+      policy.value = response.data.data
+      return
+    }
     const [p, ps, ob, pp, pe, ms] = await Promise.all([memoryV2Api.getPolicy(chatAreaId.value), memoryV2Api.listPersona(), memoryV2Api.outbox({ limit: 30 }), memoryV2Api.listPluginPolicies(), memoryV2Api.pluginExecutions({ chat_area_id: chatAreaId.value, limit: 20 }), memoryV2Api.status()])
     policy.value = p.data.data
     persona.value = ps.data.data || []
@@ -226,5 +233,5 @@ async function retryOutbox(id: string) { try { await memoryV2Api.retryOutbox(id)
 async function rebuildNamespace() { try { await memoryV2Api.rebuild(chatAreaId.value); toast.success('已加入重建队列'); await refresh() } catch { toast.error('重建失败') } }
 async function forgetArea() { if (!confirm('确认遗忘当前 ChatArea 的工作记忆和长期记忆？')) return; try { await memoryV2Api.forget(chatAreaId.value); toast.success('已遗忘'); await refresh() } catch { toast.error('遗忘失败') } }
 
-onMounted(async () => { try { await loadAreas(); await refresh() } catch { toast.error('初始化失败') } })
+onMounted(async () => { try { if (!props.areaId) await loadAreas(); await refresh() } catch { toast.error('初始化失败') } })
 </script>

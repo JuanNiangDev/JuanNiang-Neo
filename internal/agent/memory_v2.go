@@ -11,6 +11,7 @@ import (
 	"JuanNiang-Neo/internal/adapter"
 	agentprompt "JuanNiang-Neo/internal/agent/prompt"
 	"JuanNiang-Neo/internal/agent/provider"
+	"JuanNiang-Neo/internal/chatarea"
 	"JuanNiang-Neo/internal/core/models"
 	"JuanNiang-Neo/internal/memory/modules"
 )
@@ -126,7 +127,7 @@ func recallBundleText(bundle modules.RecallBundle) string {
 }
 
 func (h *HagoCenter) observeIncomingMemoryV2(ctx context.Context, msg *adapter.MessageEvent) {
-	if h.MemoryV2 == nil || msg == nil {
+	if h.MemoryV2 == nil || msg == nil || chatarea.SensitiveText(msg.RawMessage) {
 		return
 	}
 	areaType := models.AreaTypeGroup
@@ -174,7 +175,7 @@ func (h *HagoCenter) observeResponseFeedback(ctx context.Context, ev adapter.Eve
 // persistIncomingMemoryV2 只持久化机器人实际参与的用户消息。普通 Agent 路径
 // 会在构造当前轮次时写入；这里专门覆盖被插件 Consumed 后提前返回的路径。
 func (h *HagoCenter) persistIncomingMemoryV2(ctx context.Context, msg *adapter.MessageEvent) {
-	if h.MemoryV2 == nil || h.Session == nil || msg == nil {
+	if h.MemoryV2 == nil || h.Session == nil || msg == nil || chatarea.SensitiveText(msg.RawMessage) {
 		return
 	}
 	areaType := models.AreaTypeGroup

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"runtime/debug"
@@ -18,6 +19,7 @@ import (
 	"JuanNiang-Neo/internal/agent/provider"
 	"JuanNiang-Neo/internal/agent/stats"
 	"JuanNiang-Neo/internal/agent/tool"
+	"JuanNiang-Neo/internal/chatarea"
 	"JuanNiang-Neo/internal/core/models"
 	memorymodules "JuanNiang-Neo/internal/memory/modules"
 	"JuanNiang-Neo/internal/metrics"
@@ -148,13 +150,17 @@ func (h *HagoCenter) processEvent(ctx context.Context, ev adapter.Event) {
 	// 群/私聊的 message_id 各自独立递增，key 需带上 message_type。
 	// message_id 只排除缺失的 0（部分实现的 ID 是随机 int32，可能为负值）。
 	if ev.PostType == "message" && ev.Message != nil && ev.Message.MessageID != 0 {
-		key := ev.Message.MessageType + ":" + strconv.FormatInt(ev.Message.MessageID, 10)
+		key := strconv.FormatInt(ev.SelfID, 10) + ":" + ev.Message.MessageType + ":" + strconv.FormatInt(getTargetID(ev.Message), 10) + ":" + strconv.FormatInt(ev.Message.MessageID, 10)
 		if h.msgDedup.SeenBefore(ctx, key) {
 			log.Info("重复消息已丢弃", "message_id", ev.Message.MessageID, "message_type", ev.Message.MessageType, "user_id", ev.Message.UserID)
 			metrics.DedupDroppedTotal.Inc()
 			return
 		}
 	}
+	if ev.PostType == "message" && ev.Message != nil && (ev.Message.SubType == "group_self" || (ev.SelfID != 0 && ev.Message.UserID == ev.SelfID)) {
+		return
+	}
+	h.observeAreaMessage(ev)
 	// Phase 0.5: 系统级群管理检测（先于所有 Lua 插件，Go 原生）。
 	// consumed=true（图片刷屏/+1复读）直接拦截不进 Agent；
 	// 违禁类已内部处罚（不消费，消息继续流向插件与 Agent）。
@@ -569,7 +575,7 @@ func (h *HagoCenter) writeBatchToMemory(ctx context.Context, events []adapter.Ev
 		}
 		if mu := memoryMsg(ev.Message); mu != "" {
 			batchMsgs = append(batchMsgs, mu)
-			if h.Memory != nil && h.legacyMemoryWritesEnabled() {
+			if h.Memory != nil && h.legacyMemoryWritesEnabled() && !chatarea.SensitiveText(ev.Message.RawMessage) {
 				// 幂等去重键：仅真实 OneBot11 消息（message_id≠0）携带；
 				// 无 ID 的事件（cronjob/webhook 注入）不去重，避免误吞不同消息
 				msgID := ""
@@ -623,6 +629,7 @@ func (h *HagoCenter) spawnBatch(ctx context.Context, events []adapter.Event, rs 
 		group := g
 		index := i
 		go func() {
+			defer replier.SkipIfMissing(index)
 			// Agent 处理 goroutine 兜底：任一环节 panic（LLM 客户端 bug、工具实现缺陷、
 			// 数据异常）都不能让整个进程崩溃，只丢弃本条消息并记录堆栈。
 			defer func() {
@@ -671,6 +678,21 @@ func (r *orderedReplier) Enqueue(index int, fn func()) {
 		return
 	}
 	r.pending[index] = fn
+}
+
+// SkipIfMissing 在被过滤或提前结束的子批次之后释放发送顺位。
+func (r *orderedReplier) SkipIfMissing(index int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, pending := r.pending[index]; pending || index < r.next {
+		return
+	}
+	if index == r.next {
+		r.next++
+		r.runAvailableLocked(func() {})
+		return
+	}
+	r.pending[index] = func() {}
 }
 
 // runAvailableLocked 执行当前动作并连续执行后续已就绪的 pending 动作（调用方持锁）。
@@ -851,7 +873,6 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 	// 用新 ctx 继续后续调用：Agent.Run 内的 llm.call / tool.execute 及记忆召回的
 	// rag.search 需嵌套在 handle 下（而非与 handle 平级挂在 process_event 下）。
 	ctx, hspan := otelx.Span(ctx, "agent.handle",
-		attribute.String("chat_area_id", chatArea.ID),
 		attribute.Int("events", len(events)),
 	)
 	defer func() {
@@ -1058,14 +1079,33 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 		}
 		einoMsgs = append(einoMsgs, &einoschema.Message{Role: einoschema.User, Content: content})
 	}
-	for _, ev := range events {
+	auditRun, execute := h.beginAgentInteraction(ctx, chatArea.ID, userID, events)
+	if !execute {
+		return
+	}
+	auditScheduled := false
+	defer func() {
+		if !auditScheduled {
+			h.finishAgentAudit(ctx, auditRun, "failed")
+		}
+	}()
+	for index, ev := range events {
 		sourceRef := ""
 		if ev.Message.MessageID != 0 {
 			sourceRef = strconv.FormatInt(ev.Message.MessageID, 10)
 		}
-		record, _ := h.Session.AppendRecordWithSource(ctx, chatArea.ID, ev.Message.UserID, "user", strings.TrimSpace(ev.Message.RawMessage), 0, nil,
+		record, _ := h.Session.AppendRecordWithSource(ctx, chatArea.ID, ev.Message.UserID, "user", safeAgentEvidence(ev.Message.RawMessage), 0, nil,
 			models.ChatSourceUser, sourceRef, nil)
-		h.observeResponseFeedback(ctx, ev, record)
+		record = h.auditAgentInput(ctx, auditRun, ev.Message, record, index)
+		if record != nil && record.ForgottenAt == nil && record.Content != "" {
+			h.observeResponseFeedback(ctx, ev, record)
+		}
+	}
+
+	if h.EinoAgent == nil {
+		log.Error("Eino Agent 未就绪")
+		outcome = "error"
+		return
 	}
 
 	// 将 per-message 状态注入 context（避免 HagoCenter 共享字段数据竞争）
@@ -1081,20 +1121,15 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 		LoopID:             loopID,
 		ChatAreaID:         chatArea.ID,
 		MemoryQuery:        combinedUserMsg,
+		Audit:              auditRun,
 	}
 	ctx = WithMsgSessionCtx(ctx, msgCtx)
+	ctx = context.WithValue(ctx, agentInteractionKey{}, auditRun)
 
 	// 任务执行期间的发送请求（send_* / text_to_image 等）统一入队，
 	// 执行完成后由下方 Flush 统一发送，保证“中途不发、执行完再发”。
 	deferredSends := tool.NewDeferredSendQueue()
 	ctx = tool.WithDeferredSendQueue(ctx, deferredSends)
-
-	// ---------- 运行 Eino Agent ----------
-	if h.EinoAgent == nil {
-		log.Error("Eino Agent 未就绪")
-		outcome = "error"
-		return
-	}
 
 	// ReAct 循环带超时保护：provider 挂起时取消迭代而非永久阻塞。
 	// 工具调用/发送等后处理（finish 闭包）仍使用外层 ctx，不受此超时影响。
@@ -1105,7 +1140,7 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 
 	// 收集 Agent 输出 + Token 用量 + 工具调用
 	var assistantContent string
-	var totalTokens int64
+	var reportedTokens int64
 	var toolCalls []einoschema.ToolCall
 	for {
 		event, ok := iter.Next()
@@ -1115,6 +1150,9 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 		if event.Err != nil {
 			log.Error("Eino Agent 错误", "err", event.Err)
 			outcome = "error"
+			if errors.Is(event.Err, context.DeadlineExceeded) {
+				outcome = "timeout"
+			}
 			break
 		}
 		if event.Output == nil || event.Output.MessageOutput == nil {
@@ -1125,19 +1163,19 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 			assistantContent += mv.Message.Content
 			// 收集该轮 LLM 发起的工具调用（含 ReAct 中途轮次）
 			toolCalls = append(toolCalls, mv.Message.ToolCalls...)
-			// 累加每次 LLM 调用的 Token 开销（输入 + 输出，ReAct 每轮都计入）
-			if meta := mv.Message.ResponseMeta; meta != nil && meta.Usage != nil {
-				totalTokens += int64(meta.Usage.TotalTokens)
+			if auditRun == nil && mv.Message.ResponseMeta != nil && mv.Message.ResponseMeta.Usage != nil {
+				reportedTokens += int64(mv.Message.ResponseMeta.Usage.TotalTokens)
 			}
+
 		}
 	}
 
 	// 工具权限被拒（admin_only 工具被非管理员调用）：直接以权限说明回复，
 	// 覆盖 LLM 可能编造的"已执行"输出，避免误导用户
-	if msgCtx.PermDenied != "" {
-		assistantContent = msgCtx.PermDenied
-		toolCalls = nil
-		log.Warn("工具权限被拒，最终回复已覆盖为权限说明", "reason", msgCtx.PermDenied)
+	denied := msgCtx.permissionDenied.Load()
+	if denied {
+		assistantContent = permissionDeniedReply
+		log.Warn("工具权限被拒，最终回复已覆盖为权限说明", "reason", permissionDeniedReply)
 	}
 
 	// 循环超时（provider 挂起被 cancel）：计入 timeout 而非 error
@@ -1146,96 +1184,100 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 		log.Warn("Agent 循环超时", "err", agentCtx.Err(), "area", chatArea.ID)
 	}
 
-	// 工具调用记录（供聊天记录页展示）
-	callsJSON := marshalEinoToolCalls(toolCalls)
-
-	// ---------- Token 用量：会话总账（Session）+ 每日统计（TokenUsageDaily） ----------
-	if totalTokens > 0 {
-		metrics.LLMTokensTotal.WithLabelValues("agent").Add(float64(totalTokens))
+	h.saveAgentTools(ctx, auditRun, toolCalls, outcome)
+	totalTokens := h.bookAgentUsage(ctx, auditRun, sess.ID)
+	if auditRun == nil && reportedTokens > 0 {
+		totalTokens = reportedTokens
 		if err := h.Session.RecordTokenUsage(ctx, sess.ID, totalTokens); err != nil {
 			log.Error("记录 Token 用量失败", "err", err)
 		}
 	}
-
-	// 若任务期间已通过发送类工具（send_*_msg）向当前会话投递了消息，
-	// 该消息即回答本体，最终回复通常只是复述/操作过程描述，直接丢弃。
-	// 注意：必须在 Flush 之前判断（Flush 会清空队列）。
-	currentTargetID := int64(0)
-	switch msg.MessageType {
-	case "private":
-		currentTargetID = msg.UserID
-	case "group":
-		currentTargetID = msg.GroupID
+	// 已启用交互审计时，工具细节只经证据感知的审计投影读取。
+	var callsJSON models.JSONMap
+	if auditRun == nil {
+		callsJSON = marshalEinoToolCalls(auditableToolCalls(msg, toolCalls))
 	}
-	deliveredToCurrent := deferredSends.DeliveredTo(msg.MessageType, currentTargetID)
+	currentTargetID := getTargetID(msg)
 
 	// 后处理闭包：统一发送任务期间排队的内容 + 写回记忆 + 最终回复。
 	// 并行分组模式下（存在 orderedReplier）整体按消息顺序执行，避免多人回复乱序；
 	// 非分组模式直接执行。全局 sendMu 保证跨批次的发送也串行（回复不被插入打断）。
 	finish := func() {
+		var receipts []deliveryReceipt
+		var blocked bool
+		defer func() { h.finishAgentAudit(ctx, auditRun, interactionStatus(outcome, denied, blocked, receipts)) }()
 		// 群管理审核闸门（发送前，锁外执行避免持锁等待）：触发本轮 Agent 的群消息
 		// 已被 LLM 判定违规（black）时，丢弃投递到当前群会话的交付消息与最终回复——
 		// 避免"机器人回复了违规消息又被撤回"的观感。审核在途时有限等待终态
 		// （Agent ReAct 通常已覆盖审核时间，多数零等待）；超时/未送审按放行（撤回兜底）。
 		if msg.MessageType == "group" && h.GroupMgr != nil {
-			if blocked := h.GroupMgr.WaitReview(ctx, msg.GroupID, msg.UserID, msg.MessageID, groupmgr.ReviewGateWait); blocked {
+			if blocked = h.GroupMgr.WaitReview(ctx, msg.GroupID, msg.UserID, msg.MessageID, groupmgr.ReviewGateWait); blocked {
 				log.Info("群管理审核违规，丢弃 Agent 回复", "message_id", msg.MessageID, "user_id", msg.UserID, "group_id", msg.GroupID)
 				metrics.DroppedTotal.WithLabelValues("gm_verdict_black").Inc()
 				// 移除投递到当前群会话的交付消息（私聊/其他群工具消息保留）
-				deferredSends.DropDelivery(msg.MessageType, currentTargetID)
+				for _, dropped := range deferredSends.DropDelivery(msg.MessageType, currentTargetID) {
+					receipt := deliveryReceipt{TargetType: dropped.Send.MessageType, TargetID: dropped.Send.TargetID, CallID: dropped.Send.CallID, Status: dropped.Status, Name: "tool"}
+					h.auditAgentDelivery(ctx, auditRun, receipt, nil, len(receipts))
+					receipts = append(receipts, receipt)
+				}
 				assistantContent = ""
 			}
 		}
 		h.sendMu.Lock()
 		defer h.sendMu.Unlock()
 
-		// 任务执行完成：统一发送任务期间排队的内容（中途不发，执行完再发）
-		flushed := deferredSends.Flush(ctx, h.Adapter)
-
-		// 将投递给当前会话的交付消息写回记忆与聊天记录：
-		// 否则对话历史会停留在"用户消息无人回复"，导致后续 LLM 误以为旧任务仍待执行
-		// （如用户再次发言时，模型把上一个未回复的天气请求又执行一遍）。
-		// 注意：交付消息即本轮的 assistant 回复，需携带真实 token 用量，
-		// 否则 chat_records.token_count 总和（Overview 总用量）不会增长。
+		_, toolReceipts := deferredSends.FlushWithReceipts(ctx, h.Adapter)
+		var deliveredToCurrent bool
 		recordedTokens := false
-		for _, s := range flushed {
-			if !s.Delivery || s.MessageType != msg.MessageType || s.TargetID != currentTargetID {
-				continue
+		recordReply := func(text string) *models.ChatRecord {
+			if text == "" {
+				return nil
 			}
-			if text := s.Text(); text != "" {
-				tokens := 0
-				if !recordedTokens {
-					tokens = int(totalTokens)
-					recordedTokens = true // 同一轮的 token 只记一次，避免多条投递重复计数
-				}
-				h.recordChat(ctx, chatArea.ID, userID, "assistant", text, tokens, callsJSON)
-				if h.Memory != nil {
-					if h.legacyMemoryWritesEnabled() {
-						h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{Role: "assistant", Content: text}, !h.memoryV2Active(chatArea.ID))
-					}
-				}
+			tokens := 0
+			if !recordedTokens {
+				tokens = int(totalTokens)
+				recordedTokens = true
 			}
+			record := h.recordChat(ctx, chatArea.ID, userID, "assistant", text, tokens, callsJSON)
+			if h.Memory != nil && h.legacyMemoryWritesEnabled() && !chatarea.SensitiveText(text) {
+				h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{Role: "assistant", Content: text}, !h.memoryV2Active(chatArea.ID))
+			}
+			return record
 		}
-
-		// 后处理：静默检测 + 发送 + 记忆
-		if assistantContent != "" && !deliveredToCurrent {
-			silenced := msg.MessageType == "group" && isSilenceResponse(assistantContent)
-			if silenced {
-				log.Info("群聊静默响应已丢弃", "content", assistantContent, "group_id", msg.GroupID)
-				metrics.DroppedTotal.WithLabelValues("silenced").Inc()
-			} else {
-				h.sendReply(ctx, msg, assistantContent, rs)
-				h.recordChat(ctx, chatArea.ID, userID, "assistant", assistantContent, int(totalTokens), callsJSON)
-				if h.Memory != nil {
-					if h.legacyMemoryWritesEnabled() {
-						h.Memory.AddShortTermMessage(ctx, chatArea.ID, shortterm.ChatMessage{Role: "assistant", Content: assistantContent}, !h.memoryV2Active(chatArea.ID))
-					}
+		for _, result := range toolReceipts {
+			send := result.Send
+			receipt := deliveryReceipt{TargetType: send.MessageType, TargetID: send.TargetID, CallID: send.CallID, MessageID: result.MessageID, Status: result.Status, Name: "tool", Content: chatarea.MessageText(send.Message)}
+			var record *models.ChatRecord
+			if result.Status == "sent" && send.MessageType == msg.MessageType && send.TargetID == currentTargetID {
+				deliveredToCurrent = deliveredToCurrent || send.Delivery
+				if send.Delivery {
+					record = recordReply(chatarea.MessageText(send.Message))
+				}
+				if record == nil && auditRun != nil {
+					auditCtx, cancel := chatarea.AuditContext(ctx)
+					record = h.auditEvidence(auditCtx, chatArea.ID, userID, models.ChatSourceAudit, auditRun.row.ID+":delivery:"+strconv.Itoa(len(receipts)), "assistant", chatarea.CleanText(chatarea.MessageText(send.Message), 2000))
+					cancel()
 				}
 			}
-		} else if assistantContent != "" {
-			log.Info("已通过工具向当前会话发送消息，跳过最终回复", "content", assistantContent, "message_type", msg.MessageType, "target", currentTargetID)
+			if send.MessageType != msg.MessageType || send.TargetID != currentTargetID {
+				h.projectRemoteAgentDelivery(ctx, auditRun, receipt, len(receipts))
+			}
+			h.auditAgentDelivery(ctx, auditRun, receipt, record, len(receipts))
+			receipts = append(receipts, receipt)
+		}
+		if assistantContent != "" && !deliveredToCurrent && !(msg.MessageType == "group" && isSilenceResponse(assistantContent)) {
+			for _, receipt := range h.sendReply(ctx, msg, assistantContent, rs) {
+				var record *models.ChatRecord
+				if receipt.Status == "sent" {
+					record = recordReply(receipt.Content)
+				}
+				h.auditAgentDelivery(ctx, auditRun, receipt, record, len(receipts))
+				receipts = append(receipts, receipt)
+			}
 		}
 	}
+
+	auditScheduled = true
 
 	// 并行分组模式：发送动作按消息顺序投递
 	if replier := GetOrderedReplier(ctx); replier != nil {
@@ -1270,7 +1312,7 @@ const replySegmentInterval = 200 * time.Millisecond
 
 // sendReply 解析 CQ 码并组装消息段发送。
 // rs 从调用链传入，避免读取 HagoCenter 共享字段导致数据竞争。
-func (h *HagoCenter) sendReply(ctx context.Context, msg *adapter.MessageEvent, content string, rs ReplySettings) {
+func (h *HagoCenter) sendReply(ctx context.Context, msg *adapter.MessageEvent, content string, rs ReplySettings) []deliveryReceipt {
 	// 链路追踪：回复发送 span（段间延迟风控包含在耗时内）
 	_, span := otelx.Span(ctx, "send.reply",
 		attribute.String("message_type", msg.MessageType),
@@ -1305,6 +1347,7 @@ func (h *HagoCenter) sendReply(ctx context.Context, msg *adapter.MessageEvent, c
 		"message_type", msg.MessageType,
 		"strip_markdown", rs.StripMarkdown,
 	)
+	receipts := make([]deliveryReceipt, 0, len(parts))
 	for i, part := range parts {
 		// 段间延迟：首段立即发，后续段之间间隔 replySegmentInterval，规避 QQ 风控
 		if i > 0 {
@@ -1327,12 +1370,17 @@ func (h *HagoCenter) sendReply(ctx context.Context, msg *adapter.MessageEvent, c
 			"message_type", msg.MessageType,
 		)
 		var err error
+		receipt := deliveryReceipt{TargetType: msg.MessageType, TargetID: getTargetID(msg), Status: "sent", Name: "reply", Content: part}
 		switch msg.MessageType {
 		case "private":
-			_, err = h.Adapter.SendPrivateMsg(msg.UserID, segments)
+			receipt.MessageID, err = h.Adapter.SendPrivateMsg(msg.UserID, segments)
 		case "group":
-			_, err = h.Adapter.SendGroupMsg(msg.GroupID, segments)
+			receipt.MessageID, err = h.Adapter.SendGroupMsg(msg.GroupID, segments)
 		}
+		if err != nil {
+			receipt.Status = "failed"
+		}
+		receipts = append(receipts, receipt)
 		if err != nil {
 			log.Error("发送消息失败",
 				"part", i+1,
@@ -1342,6 +1390,7 @@ func (h *HagoCenter) sendReply(ctx context.Context, msg *adapter.MessageEvent, c
 			)
 		}
 	}
+	return receipts
 }
 
 // parseCQToSegments 将包含 CQ 码的文本解析为 adapter.Segment 数组。
@@ -1625,13 +1674,13 @@ func getTargetID(msg *adapter.MessageEvent) int64 {
 	}
 }
 
-func (h *HagoCenter) recordChat(ctx context.Context, chatAreaID string, userID int64, role, content string, tokens int, toolCalls models.JSONMap) {
-	record, err := h.Session.AppendRecordWithSource(ctx, chatAreaID, userID, role, content, tokens, toolCalls, models.ChatSourceAgent, "", nil)
+func (h *HagoCenter) recordChat(ctx context.Context, chatAreaID string, userID int64, role, content string, tokens int, toolCalls models.JSONMap) *models.ChatRecord {
+	record, err := h.Session.AppendRecordWithSource(ctx, chatAreaID, userID, role, chatarea.CleanText(content, 2000), tokens, toolCalls, models.ChatSourceAgent, "", nil)
 	if err != nil {
 		log.Error("记录聊天失败", "err", err)
-		return
+		return nil
 	}
-	if h.memoryV2Observe(chatAreaID) {
+	if h.memoryV2Observe(chatAreaID) && !chatarea.SensitiveText(content) {
 		var recordID *int64
 		if record != nil {
 			recordID = &record.ID
@@ -1643,6 +1692,7 @@ func (h *HagoCenter) recordChat(ctx context.Context, chatAreaID string, userID i
 			},
 		})
 	}
+	return record
 }
 
 // marshalEinoToolCalls 将 Eino schema ToolCall 列表转为 JSONMap 存入 DB（聊天记录的 tool_calls 列）
@@ -1657,7 +1707,7 @@ func marshalEinoToolCalls(tcs []einoschema.ToolCall) models.JSONMap {
 			"type": tc.Type,
 			"function": map[string]any{
 				"name":      tc.Function.Name,
-				"arguments": tc.Function.Arguments,
+				"arguments": chatarea.CleanText(tc.Function.Arguments, 1000),
 			},
 		})
 	}

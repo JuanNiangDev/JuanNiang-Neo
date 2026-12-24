@@ -158,7 +158,10 @@ func apiTimeoutForAction(action string) time.Duration {
 	}
 }
 
-func (s *wsServer) callAPI(action string, params map[string]any) (*APIResponse, error) {
+func (s *wsServer) callAPIContext(ctx context.Context, action string, params map[string]any) (*APIResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	selfID := s.selfID()
 	if selfID == 0 {
 		return nil, fmt.Errorf("no active connection")
@@ -200,7 +203,17 @@ func (s *wsServer) callAPI(action string, params map[string]any) (*APIResponse, 
 	}
 
 	conn.mu.Lock()
-	err := conn.conn.WriteJSON(req)
+	deadline := time.Now().Add(apiTimeoutForAction(action))
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
+	err := ctx.Err()
+	if err == nil {
+		err = conn.conn.SetWriteDeadline(deadline)
+	}
+	if err == nil {
+		err = conn.conn.WriteJSON(req)
+	}
 	conn.mu.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("write api request: %w", err)
@@ -221,6 +234,8 @@ func (s *wsServer) callAPI(action string, params map[string]any) (*APIResponse, 
 		return rsp, nil
 	case <-timer.C:
 		return nil, fmt.Errorf("api %s timeout", action)
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-s.ctx.Done():
 		return nil, s.ctx.Err()
 	}

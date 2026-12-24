@@ -52,11 +52,12 @@ type Indexer interface {
 }
 
 type Config struct {
-	FormationPoll    time.Duration
-	FormationWorkers int
-	OutboxPoll       time.Duration
-	GCPoll           time.Duration
-	Lease            time.Duration
+	FormationPoll        time.Duration
+	FormationWorkers     int
+	OutboxPoll           time.Duration
+	GCPoll               time.Duration
+	Lease                time.Duration
+	CheckWorkingEvidence bool
 }
 
 func defaultConfig(c Config) Config {
@@ -528,7 +529,7 @@ collect:
 		_ = s.dao.TouchMemory(context.Background(), selectedIDs)
 	}
 	if s.working != nil {
-		if working, err := s.working.List(ctx, req.ChatAreaID); err == nil {
+		if working, err := s.readWorking(ctx, req.ChatAreaID); err == nil {
 			for i := len(working) - 1; i >= 0; i-- {
 				m := working[i]
 				if !consumerAllowsWorking(req.Consumer, m) {
@@ -613,7 +614,7 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 	if err != nil || !policy.Enabled {
 		return err
 	}
-	messages, err := s.working.List(ctx, job.ChatAreaID)
+	messages, err := s.readWorking(ctx, job.ChatAreaID)
 	if err != nil || len(messages) == 0 {
 		return err
 	}

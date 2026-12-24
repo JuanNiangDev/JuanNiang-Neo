@@ -218,3 +218,72 @@ func TestPostgresCompactionQueueAndCoverage(t *testing.T) {
 		t.Fatalf("会话策略的显式零值未持久化: %+v err=%v", saved, err)
 	}
 }
+
+func TestPostgresForgetChatAreaEvidence(t *testing.T) {
+	db, dao := openPostgresMemoryTest(t)
+	ctx := context.Background()
+	if err := db.AutoMigrate(&models.ChatArea{}, &models.ChatRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	area := models.ChatArea{ID: uuid.NewString(), AreaType: models.AreaTypeGroup, TargetID: 56284}
+	other := models.ChatArea{ID: uuid.NewString(), AreaType: models.AreaTypePrivate, TargetID: 56284}
+	for _, a := range []models.ChatArea{area, other} {
+		if err := db.Create(&a).Error; err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Unscoped().Delete(&a) })
+	}
+	record := models.ChatRecord{
+		ChatAreaID: area.ID, UserID: 42, Source: models.ChatSourceUser, Role: "user", SourceRef: "300",
+		Content: "待撤销的语句",
+	}
+	if err := db.Create(&record).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Unscoped().Delete(&record) })
+	state := modules.MemoryWorkingState{ID: uuid.NewString(), ChatAreaID: area.ID, Summary: "包含待撤销的工作摘要"}
+	if err := db.Create(&state).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Delete(&state) })
+	var items []*modules.MemoryItem
+	for _, a := range []models.ChatArea{area, other} {
+		item := &modules.MemoryItem{
+			Scope: modules.ScopeChatArea, ChatAreaID: a.ID, Kind: modules.KindFact, FactKey: "evidence-test",
+			Status: modules.StatusActive, Content: "旧版以 OneBot ID 关联的事实", Confidence: 1,
+		}
+		source := modules.MemorySource{
+			OneBotMessageID: record.SourceRef, ContentHash: uuid.NewString(), SourceType: models.ChatSourceUser, SourceTime: time.Now(),
+		}
+		if err := dao.UpsertMemory(ctx, item, &source, "chat_area:"+a.ID); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			db.Where("memory_item_id = ?", item.ID).Delete(&modules.MemoryIndexOutbox{})
+			db.Where("memory_item_id = ?", item.ID).Delete(&modules.MemorySource{})
+			db.Unscoped().Delete(item)
+		})
+		items = append(items, item)
+	}
+	revoked, err := dao.ForgetEvidence(ctx, record.ID, 0, "test")
+	if err != nil || revoked != 1 {
+		t.Fatalf("revoked sources = %v, err = %v", revoked, err)
+	}
+	if err := db.First(&record, record.ID).Error; err != nil || record.ForgottenAt == nil || record.Content != "" {
+		t.Fatalf("forgotten evidence: %+v %v", record, err)
+	}
+	for i, want := range []modules.MemoryStatus{modules.StatusDisabled, modules.StatusActive} {
+		item, err := dao.GetMemoryByID(ctx, items[i].ID)
+		if err != nil || item.Status != want {
+			t.Fatalf("memory %d: %+v %v", i, item, err)
+		}
+	}
+	working, err := dao.GetWorkingState(ctx, area.ID)
+	if err != nil || working != nil {
+		t.Fatalf("working state was not cleared: %+v %v", working, err)
+	}
+	revoked, err = dao.ForgetEvidence(ctx, record.ID, 0, "test retry")
+	if err != nil || revoked != 0 {
+		t.Fatalf("retry revoked sources = %v, err = %v", revoked, err)
+	}
+}

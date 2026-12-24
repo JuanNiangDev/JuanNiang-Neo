@@ -303,17 +303,18 @@ func RawChatAreaList2Resp(raw []models.ChatArea) []ChatAreaResp {
 
 func RawChatRecord2Resp(raw *models.ChatRecord) ChatRecordResp {
 	return ChatRecordResp{
-		ID:         raw.ID,
-		ChatAreaID: raw.ChatAreaID,
-		UserID:     raw.UserID,
-		Role:       raw.Role,
-		Content:    raw.Content,
-		TokenCount: raw.TokenCount,
-		ToolCalls:  raw.ToolCalls,
-		Source:     raw.Source,
-		SourceRef:  raw.SourceRef,
-		Metadata:   raw.Metadata,
-		CreatedAt:  raw.CreatedAt,
+		ID:          raw.ID,
+		ChatAreaID:  raw.ChatAreaID,
+		UserID:      raw.UserID,
+		Role:        raw.Role,
+		Content:     raw.Content,
+		TokenCount:  raw.TokenCount,
+		ToolCalls:   raw.ToolCalls,
+		Source:      raw.Source,
+		SourceRef:   raw.SourceRef,
+		Metadata:    raw.Metadata,
+		CreatedAt:   raw.CreatedAt,
+		ForgottenAt: raw.ForgottenAt,
 	}
 }
 

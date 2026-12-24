@@ -263,17 +263,18 @@ type ChatAreaResp struct {
 }
 
 type ChatRecordResp struct {
-	ID         int64          `json:"id"`
-	ChatAreaID string         `json:"chat_area_id"`
-	UserID     int64          `json:"user_id"`
-	Role       string         `json:"role"`
-	Content    string         `json:"content"`
-	TokenCount int            `json:"token_count"`
-	ToolCalls  models.JSONMap `json:"tool_calls"`
-	Source     string         `json:"source"`
-	SourceRef  string         `json:"source_ref,omitempty"`
-	Metadata   models.JSONMap `json:"metadata,omitempty"`
-	CreatedAt  time.Time      `json:"created_at"`
+	ID          int64          `json:"id"`
+	ChatAreaID  string         `json:"chat_area_id"`
+	UserID      int64          `json:"user_id"`
+	Role        string         `json:"role"`
+	Content     string         `json:"content"`
+	TokenCount  int            `json:"token_count"`
+	ToolCalls   models.JSONMap `json:"tool_calls"`
+	Source      string         `json:"source"`
+	SourceRef   string         `json:"source_ref,omitempty"`
+	Metadata    models.JSONMap `json:"metadata,omitempty"`
+	CreatedAt   time.Time      `json:"created_at"`
+	ForgottenAt *time.Time     `json:"forgotten_at,omitempty"`
 }
 
 type OverviewResp struct {

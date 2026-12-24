@@ -29,6 +29,7 @@ const router = createRouter({
         { path: 'tools', name: 'Tools', component: () => import('@/views/ToolsPage.vue') },
         { path: 'acl', name: 'ACL', component: () => import('@/views/ACLPage.vue') },
         { path: 'chat-areas', name: 'ChatAreas', component: () => import('@/views/ChatAreasPage.vue') },
+        { path: 'chat-areas/:id', name: 'ChatAreaDetail', component: () => import('@/views/ChatAreaDetailPage.vue') },
         { path: 'chat-records', name: 'ChatRecords', component: () => import('@/views/ChatRecordsPage.vue') },
         { path: 'memory', name: 'Memory', component: () => import('@/views/MemoryPage.vue') },
         { path: 'memory-v2', name: 'MemoryV2', component: () => import('@/views/MemoryV2Page.vue') },

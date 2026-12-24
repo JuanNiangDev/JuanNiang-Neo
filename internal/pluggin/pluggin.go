@@ -213,6 +213,7 @@ type PluginEngine struct {
 	agentOp    AgentOperator
 	llmAccess  LLMAccess
 	memorySink PluginMemorySink
+	auditSink  PluginAuditSink
 	// asyncAPIs 异步 API 注册表：kind（如 "chat"）→ 派发规格。xxx_async 类接口
 	// 提交后立即返回 req_id，阻塞操作在独立 goroutine 完成，完成后派发到插件
 	// Lua 入口函数（如 on_chat_response）。注册表集中管理，后续新增
@@ -706,37 +707,34 @@ func (pe *PluginEngine) HasPluginCommand(raw string) bool {
 // sendReply 内部辅助：根据 event 的 message_type 回复到对应会话，并通知出站消息钩子。
 // 仅当 PluginEngine 持有 adapter 时有效。
 func (pe *PluginEngine) sendReply(event EventData, content, sourcePlugin string, execution PluginExecutionContext) {
-	if pe.adapter == nil {
-		return
-	}
+	var id, target int64
+	var err error
 	switch event.MessageType {
 	case "private":
-		if id, err := pe.adapter.SendPrivateMsg(event.UserID, content); err == nil && sourcePlugin != "" {
-			policy, extract := pe.outputPolicy(sourcePlugin, execution.OutputMemory)
-			pe.emitOutboundAsync(OutboundEvent{
-				SourcePlugin: sourcePlugin,
-				MessageType:  "private",
-				TargetID:     event.UserID,
-				SendKind:     "msg",
-				MessageID:    id,
-				Msg:          content,
-				Execution:    execution, Memory: policy, AllowExtract: extract,
-			})
+		target = event.UserID
+		if pe.adapter != nil {
+			id, err = pe.adapter.SendPrivateMsg(target, content)
 		}
 	case "group":
-		if id, err := pe.adapter.SendGroupMsg(event.GroupID, content); err == nil && sourcePlugin != "" {
-			policy, extract := pe.outputPolicy(sourcePlugin, execution.OutputMemory)
-			pe.emitOutboundAsync(OutboundEvent{
-				SourcePlugin: sourcePlugin,
-				MessageType:  "group",
-				TargetID:     event.GroupID,
-				SendKind:     "msg",
-				MessageID:    id,
-				Msg:          content,
-				Execution:    execution, Memory: policy, AllowExtract: extract,
-			})
+		target = event.GroupID
+		if pe.adapter != nil {
+			id, err = pe.adapter.SendGroupMsg(target, content)
 		}
+	default:
+		return
 	}
+	if sourcePlugin == "" {
+		return
+	}
+	if pe.adapter == nil || err != nil {
+		pe.auditFailedSend(execution, event.MessageType, target, "msg")
+		return
+	}
+	policy, extract := pe.outputPolicy(sourcePlugin, execution.OutputMemory)
+	pe.emitOutboundAsync(OutboundEvent{
+		SourcePlugin: sourcePlugin, MessageType: event.MessageType, TargetID: target, SendKind: "msg", MessageID: id,
+		Msg: content, Execution: execution, Memory: policy, AllowExtract: extract,
+	})
 }
 
 // OnWebhook 触发插件的 on_webhook 回调。
@@ -1196,6 +1194,11 @@ func (pe *PluginEngine) dispatchMessage(ev adapter.Event) DispatchResult {
 		p.State.Pop(2)
 		p.currentEv, p.currentExecution = prevEv, prevExecution
 		p.stateMu.Unlock()
+		consumed, _ := consumedRet.(lua.LBool)
+		skipReply, _ := skipReplyRet.(lua.LBool)
+		if consumed || skipReply {
+			pe.activateAudit(execution)
+		}
 		pe.finishExecution(execution, "completed")
 
 		if consumedRet.Type() == lua.LTBool && bool(consumedRet.(lua.LBool)) {
@@ -1931,7 +1934,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 				t0 := time.Now()
 				if msgID, err := sendAdp.SendPrivateMsg(userID, msg); err != nil {
 					log.Warn("插件异步发送私聊消息失败", "plugin", pluginName, "user_id", userID, "err", err)
-					pe.finishDirectSendExecution(execution, "failed")
+					pe.auditFailedSend(execution, "private", userID, "msg")
 				} else {
 					log.Debug("插件异步发送私聊消息完成", "plugin", pluginName, "user_id", userID, "dur_ms", time.Since(t0).Milliseconds())
 					dispatchSentMsg("private", userID, msgID, "msg", msg, execution, memoryOverride)
@@ -1948,7 +1951,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 				t0 := time.Now()
 				if msgID, err := sendAdp.SendGroupMsg(groupID, msg); err != nil {
 					log.Warn("插件异步发送群消息失败", "plugin", pluginName, "group_id", groupID, "err", err)
-					pe.finishDirectSendExecution(execution, "failed")
+					pe.auditFailedSend(execution, "group", groupID, "msg")
 				} else {
 					log.Debug("插件异步发送群消息完成", "plugin", pluginName, "group_id", groupID, "dur_ms", time.Since(t0).Milliseconds())
 					dispatchSentMsg("group", groupID, msgID, "msg", msg, execution, memoryOverride)
@@ -1966,7 +1969,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 				msg := fmt.Sprintf("[CQ:image,file=stk://%s,subType=1]", stickerID)
 				if msgID, err := sendAdp.SendGroupMsg(groupID, msg); err != nil {
 					log.Warn("插件异步发送群表情失败", "plugin", pluginName, "group_id", groupID, "sticker", stickerID, "err", err)
-					pe.finishDirectSendExecution(execution, "failed")
+					pe.auditFailedSend(execution, "group", groupID, "sticker")
 				} else {
 					dispatchSentMsg("group", groupID, msgID, "sticker", msg, execution)
 				}
@@ -1981,7 +1984,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 				msg := fmt.Sprintf("[CQ:image,file=stk://%s,subType=1]", stickerID)
 				if msgID, err := sendAdp.SendPrivateMsg(userID, msg); err != nil {
 					log.Warn("插件异步发送私聊表情失败", "plugin", pluginName, "user_id", userID, "sticker", stickerID, "err", err)
-					pe.finishDirectSendExecution(execution, "failed")
+					pe.auditFailedSend(execution, "private", userID, "sticker")
 				} else {
 					dispatchSentMsg("private", userID, msgID, "sticker", msg, execution)
 				}
@@ -1996,7 +1999,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			if err == nil {
 				dispatchSentMsg("private", userID, msgID, "msg", msg, execution, memoryOverride)
 			} else {
-				pe.finishDirectSendExecution(execution, "failed")
+				pe.auditFailedSend(execution, "private", userID, "msg")
 			}
 			return pushResult(L, err)
 		},
@@ -2008,7 +2011,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			if err == nil {
 				dispatchSentMsg("group", groupID, msgID, "msg", msg, execution, memoryOverride)
 			} else {
-				pe.finishDirectSendExecution(execution, "failed")
+				pe.auditFailedSend(execution, "group", groupID, "msg")
 			}
 			return pushResult(L, err)
 		},
@@ -2026,7 +2029,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			go func() {
 				if msgID, err := sendAdp.SendGroupForwardMsg(groupID, nodes); err != nil {
 					log.Warn("插件异步发送群合并转发失败", "plugin", pluginName, "group_id", groupID, "nodes", len(nodes), "err", err)
-					pe.finishDirectSendExecution(execution, "failed")
+					pe.auditFailedSend(execution, "group", groupID, "forward")
 				} else {
 					dispatchSentForward("group", groupID, msgID, nodes, execution)
 				}
@@ -2042,7 +2045,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			execution := pe.executionForSend(L, pluginName)
 			id, err := sendAdp.SendGroupForwardMsg(groupID, nodes)
 			if err != nil {
-				pe.finishDirectSendExecution(execution, "failed")
+				pe.auditFailedSend(execution, "group", groupID, "forward")
 				return pushResult(L, err)
 			}
 			dispatchSentForward("group", groupID, id, nodes, execution)
@@ -2059,7 +2062,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			go func() {
 				if msgID, err := sendAdp.SendPrivateForwardMsg(userID, nodes); err != nil {
 					log.Warn("插件异步发送私聊合并转发失败", "plugin", pluginName, "user_id", userID, "nodes", len(nodes), "err", err)
-					pe.finishDirectSendExecution(execution, "failed")
+					pe.auditFailedSend(execution, "private", userID, "forward")
 				} else {
 					dispatchSentForward("private", userID, msgID, nodes, execution)
 				}
@@ -2075,7 +2078,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			execution := pe.executionForSend(L, pluginName)
 			id, err := sendAdp.SendPrivateForwardMsg(userID, nodes)
 			if err != nil {
-				pe.finishDirectSendExecution(execution, "failed")
+				pe.auditFailedSend(execution, "private", userID, "forward")
 				return pushResult(L, err)
 			}
 			dispatchSentForward("private", userID, id, nodes, execution)

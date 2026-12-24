@@ -178,7 +178,7 @@ func send_sticker(adapter AdapterProvider, getCurrentMsg func(ctx context.Contex
 			return "", fmt.Errorf("缺少目标，且无法从当前会话推断")
 		}
 		if q := GetDeferredSendQueue(ctx); q != nil {
-			q.Add(DeferredSend{MessageType: msgType, TargetID: targetID, Message: msg, Delivery: true})
+			q.AddFromTool(ctx, DeferredSend{MessageType: msgType, TargetID: targetID, Message: msg, Delivery: true})
 			return "表情已加入发送队列，将在任务执行完成后统一发送", nil
 		}
 		var id int64
@@ -410,7 +410,7 @@ func send_private_msg(adapter AdapterProvider, getCurrentMsg func(ctx context.Co
 		}
 		// 任务执行期间不直接发送：入队等待，任务完成后由事件循环统一发送
 		if q := GetDeferredSendQueue(ctx); q != nil {
-			q.Add(DeferredSend{MessageType: "private", TargetID: userID, Message: msg, Delivery: true})
+			q.AddFromTool(ctx, DeferredSend{MessageType: "private", TargetID: userID, Message: msg, Delivery: true})
 			return "私聊消息已加入发送队列，将在任务执行完成后统一发送", nil
 		}
 		id, err := adapter.SendPrivateMsg(userID, msg)
@@ -480,7 +480,7 @@ func send_group_msg(adapter AdapterProvider, getCurrentMsg func(ctx context.Cont
 		}
 		// 任务执行期间不直接发送：入队等待，任务完成后由事件循环统一发送
 		if q := GetDeferredSendQueue(ctx); q != nil {
-			q.Add(DeferredSend{MessageType: "group", TargetID: groupID, Message: msg, Delivery: true})
+			q.AddFromTool(ctx, DeferredSend{MessageType: "group", TargetID: groupID, Message: msg, Delivery: true})
 			return "群消息已加入发送队列，将在任务执行完成后统一发送", nil
 		}
 		id, err := adapter.SendGroupMsg(groupID, msg)
@@ -1356,7 +1356,7 @@ func send_face(adapter AdapterProvider, getCurrentMsg func(ctx context.Context) 
 			} else {
 				targetID = msg.GroupID
 			}
-			q.Add(DeferredSend{MessageType: msg.MessageType, TargetID: targetID, Message: cqCode})
+			q.AddFromTool(ctx, DeferredSend{MessageType: msg.MessageType, TargetID: targetID, Message: cqCode})
 			return fmt.Sprintf("QQ 表情 (face_id=%d) 已加入发送队列，将在任务执行完成后统一发送", p.FaceID), nil
 		}
 		switch msg.MessageType {

@@ -1,11 +1,11 @@
 <template>
   <div>
-    <div class="page-header"><div class="page-title">Chat Records</div><div class="page-subtitle">按 ChatArea 分页查询聊天记录</div></div>
+    <div v-if="!areaId" class="page-header"><div class="page-title">Chat Records</div><div class="page-subtitle">按 ChatArea 分页查询聊天记录</div></div>
 
     <!-- Filters -->
     <v-card rounded="lg" elevation="1" class="mb-4 pa-4">
       <v-row dense align="center">
-        <v-col cols="12" md="5">
+        <v-col v-if="!areaId" cols="12" md="5">
           <v-select
             v-model="chatAreaId"
             :items="chatAreaItems"
@@ -79,7 +79,7 @@
             <!-- 右：内容 + Tool Calls (2 份) -->
             <v-col cols="8" class="detail-right pa-4">
               <div class="text-caption text-medium-emphasis mb-2">内容</div>
-              <div class="content-box">{{ detail.content }}</div>
+              <div class="content-box">{{ detail.forgotten_at ? '原文已撤销' : detail.content }}</div>
 
               <div v-if="hasToolCalls" class="mt-4">
                 <div class="text-caption text-medium-emphasis mb-2">Tool Calls (JSON)</div>
@@ -101,10 +101,12 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
 import { chatRecordApi, chatAreaApi, type ChatRecordResp, type ChatAreaResp } from '@/api'
+import { chatAreaDetailApi } from '@/api/chat-area'
 import { useToastStore } from '@/stores/toast'
 
+const props = defineProps<{ areaId?: string; archive?: boolean }>()
 const toastStore = useToastStore()
-const loading = ref(false); const chatAreaId = ref(''); const roleFilter = ref(''); const limit = ref(20)
+const loading = ref(false); const chatAreaId = ref(props.areaId || ''); const roleFilter = ref(''); const limit = ref(20)
 const records = ref<ChatRecordResp[]>([]); const total = ref(0); const page = ref(1)
 const chatAreaItems = ref<{label: string; value: string}[]>([])
 const detailDialog = ref(false)
@@ -117,7 +119,7 @@ const headers = [
 ]
 
 // 每页条数（防 0 / 空值）
-const perPage = computed(() => Math.max(1, Number(limit.value) || 20))
+const perPage = computed(() => Math.min(100, Math.max(1, Number(limit.value) || 20)))
 // 总页数（防除零）
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / perPage.value)))
 
@@ -127,7 +129,8 @@ async function fetch() {
   loading.value = true
   const offset = (page.value - 1) * perPage.value
   try {
-    const res = await chatRecordApi.list(chatAreaId.value, { limit: perPage.value, offset, role: roleFilter.value || undefined })
+    const params = { limit: Math.min(perPage.value, 100), offset, role: roleFilter.value || undefined }
+    const res = props.archive ? await chatAreaDetailApi.archive(chatAreaId.value, params) : await chatRecordApi.list(chatAreaId.value, params)
     records.value = res.data.data.list; total.value = res.data.data.total
   } catch { toastStore.error('查询失败') } finally { loading.value = false }
 }
@@ -170,7 +173,7 @@ function openDetail(_e: unknown, payload: any) {
   openDetailById(raw)
 }
 
-onMounted(fetchChatAreas)
+onMounted(() => props.areaId ? fetch() : fetchChatAreas())
 </script>
 
 <style scoped>

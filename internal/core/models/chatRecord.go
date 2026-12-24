@@ -35,6 +35,7 @@ const (
 	ChatSourceAgent    = "agent"
 	ChatSourcePlugin   = "plugin"
 	ChatSourceGroupMgr = "groupmgr"
+	ChatSourceAudit    = "audit"
 )
 
 func (ChatRecord) TableName() string {

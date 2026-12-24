@@ -6,30 +6,38 @@ import (
 	"errors"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type SessionDAO struct{ db *gorm.DB }
 
 func NewSessionDAO(db *gorm.DB) *SessionDAO { return &SessionDAO{db: db} }
 
-func (d *SessionDAO) GetOrCreate(ctx context.Context, chatAreaID string) (*models.Session, error) {
+func (d *SessionDAO) GetByChatArea(ctx context.Context, chatAreaID string) (*models.Session, error) {
 	var s models.Session
-	err := d.db.WithContext(ctx).Where("chat_area_id = ?", chatAreaID).First(&s).Error
-	if err == nil {
-		return &s, nil
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, err
-	}
+	err := d.db.WithContext(ctx).Where("chat_area_id = ?", chatAreaID).Order("created_at ASC").First(&s).Error
+	return &s, err
+}
 
-	s = models.Session{
-		ID:         newUUID(),
-		ChatAreaID: chatAreaID,
+func (d *SessionDAO) GetOrCreate(ctx context.Context, chatAreaID string) (*models.Session, error) {
+	s, err := d.GetByChatArea(ctx, chatAreaID)
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return s, err
 	}
-	if err := d.db.WithContext(ctx).Create(&s).Error; err != nil {
-		return nil, err
-	}
-	return &s, nil
+	err = d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 元数据 worker 和 ReAct 可能同时首次建立 Session。
+		var area models.ChatArea
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&area, "id = ?", chatAreaID).Error; err != nil {
+			return err
+		}
+		s, err = NewSessionDAO(tx).GetByChatArea(ctx, chatAreaID)
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		s = &models.Session{ID: newUUID(), ChatAreaID: chatAreaID}
+		return tx.Create(s).Error
+	})
+	return s, err
 }
 
 func (d *SessionDAO) GetByID(ctx context.Context, id string) (*models.Session, error) {
