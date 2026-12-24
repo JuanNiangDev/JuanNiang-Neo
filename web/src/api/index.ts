@@ -19,10 +19,8 @@ export interface AddProviderReq { name: string; type: string; endpoint: string; 
 export interface MCPServerResp { id: string; name: string; server_url: string; headers: Record<string, any>; timeout: number; retry_count: number; tool_filter: string[]; auto_reconnect: boolean; is_active: boolean; created_at: string }
 export interface AddMCPServerReq { name: string; server_url: string; headers?: Record<string, any>; timeout?: number; retry_count?: number; tool_filter?: string[]; auto_reconnect?: boolean; is_active: boolean }
 
-export interface ShortTermMemoryResp { id: string; chat_area_id: string; window_size: number; auto_compact: boolean; created_at: string }
-export interface LongTermMemoryResp { id: string; chat_area_id: string; hot_area_size: number; hot_memory_ttl: number; gc_interval_days: number; created_at: string }
 
-export interface PromptResp { id: string; name: string; content: string; type: string; is_active: boolean; is_system: boolean; created_at: string }
+export interface PromptResp { id: string; name: string; content: string; type: string; is_active: boolean; is_system: boolean; created_at: string; updated_at: string; source: string }
 export interface AddPromptReq { name: string; content: string; type: string; is_active: boolean }
 export interface PromptPreviewResp { version: string; hash: string; bytes: number; runes: number; estimated_tokens: number; warnings: string[]; content: string }
 
@@ -103,14 +101,6 @@ export const mcpApi = {
 }
 
 // ======== Memory ========
-export const memoryApi = {
-  getShortTerm: (chatAreaID: string) => client.get(`/memory/${chatAreaID}/short-term`),
-  updateShortTerm: (chatAreaID: string, data: { window_size: number; auto_compact: boolean }) => client.put(`/memory/${chatAreaID}/short-term`, data),
-  getLongTerm: (chatAreaID: string) => client.get(`/memory/${chatAreaID}/long-term`),
-  updateLongTerm: (chatAreaID: string, data: { hot_area_size: number; hot_memory_ttl: number; gc_interval_days?: number }) => client.put(`/memory/${chatAreaID}/long-term`, data),
-  syncRAG: () => client.post('/memory/sync-rag'),
-}
-
 export interface MemoryV2Item {
   id: string; scope: string; chat_area_id?: string; subject_user_id?: number; kind: string
   fact_key?: string; content: string; status: string; confidence: number; importance: number
@@ -126,8 +116,14 @@ export interface MemoryV2Policy {
   dormant_threshold: number; dormant_grace_days: number
   plugin_output: 'working' | 'none'; plugin_long_term: 'explicit' | 'extract'; enabled: boolean
 }
-export interface PersonaV2Item { id?: string; layer: 'core' | 'learned_style' | 'autobiographical'; content: string; status: string; confidence: number; source?: string }
+export interface PersonaV2Item { id?: string; layer: 'learned_style' | 'autobiographical'; content: string; status: string; confidence: number; source?: string; created_at?: string; updated_at?: string }
 export interface PluginMemoryV2Policy { id?: string; plugin_ppid: string; output: 'working' | 'none'; long_term: 'explicit' | 'extract' }
+
+export interface PluginMemoryCatalogItem {
+ plugin_ppid: string; name: string; description: string; version: string; installed: boolean; is_active: boolean
+ manifest: { output: string; long_term: string }; override?: PluginMemoryV2Policy
+ current: { output: string; long_term: string }; policy_source: string
+}
 
 export const memoryV2Api = {
   status: () => client.get('/memory-v2/status'),
@@ -141,6 +137,11 @@ export const memoryV2Api = {
   forgetEvidence: (recordID: number, reason = '') => client.post(`/memory-v2/evidence/chat-records/${recordID}/forget`, null, { params: { reason } }),
   getPolicy: (chatAreaID: string) => client.get(`/memory-v2/policies/${chatAreaID || '_global'}`),
   savePolicy: (chatAreaID: string, data: MemoryV2Policy) => client.put(`/memory-v2/policies/${chatAreaID || '_global'}`, data),
+  getPersona: (id: string) => client.get(`/memory-v2/persona/${id}`),
+  updatePersona: (id: string, data: Partial<PersonaV2Item>) => client.put(`/memory-v2/persona/${id}`, data),
+  togglePersona: (id: string, is_active: boolean) => client.put(`/memory-v2/persona/${id}/toggle`, { is_active }),
+  deletePersona: (id: string) => client.delete(`/memory-v2/persona/${id}`),
+  pluginCatalog: () => client.get<import('./client').ApiResponse<PluginMemoryCatalogItem[]>>('/memory-v2/plugin-policies/catalog'),
   listPersona: () => client.get('/memory-v2/persona'),
   savePersona: (data: PersonaV2Item) => client.post('/memory-v2/persona', data),
   pluginExecutions: (params?: Record<string, any>) => client.get('/memory-v2/plugin-executions', { params }),

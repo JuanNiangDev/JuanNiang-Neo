@@ -1,7 +1,7 @@
 <template>
   <div>
     <div class="page-header">
-      <div class="page-title">Skill 管理</div>
+      <h1 class="page-title">Skill 管理</h1>
       <div class="page-subtitle">管理关键词/正则触发的工具与 Prompt 组合</div>
     </div>
     <div class="d-flex justify-end mb-4"><v-btn color="primary" prepend-icon="mdi-plus" @click="openAdd">新增 Skill</v-btn></div>

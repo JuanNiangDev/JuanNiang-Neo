@@ -1,4 +1,5 @@
 import type { MockHandler } from './plugin'
+import { memoryV2Handlers } from './memory-v2'
 
 // ============================================================
 // Mock Data Store (in-memory, resets on HMR)
@@ -319,9 +320,6 @@ let adapterConfig = {
   enabled: true,
 }
 
-// --- Memory configs cache ---
-const memoryConfigs: Record<string, any> = {}
-
 // --- T2I ---
 let t2iConfig = { base_url: 'http://localhost:7860', timeout: 120000, is_active: false, healthy: false }
 
@@ -344,6 +342,7 @@ const err = (status: number, info: string) => ({ status, info, data: null })
 // Route Handlers
 // ============================================================
 export const mockHandlers: MockHandler[] = [
+ ...memoryV2Handlers,
   // ============ Auth ============
   {
     method: 'POST', path: '/login',
@@ -504,40 +503,6 @@ export const mockHandlers: MockHandler[] = [
       if (idx === -1) return err(40010, 'MCP 服务器不存在')
       mcpServers[idx].is_active = body.is_active
       return ok(null)
-    }
-  },
-
-  // ============ Memory ============
-  {
-    method: 'GET', path: '/memory/:chatAreaID/short-term',
-    handler({ params }) {
-      if (!memoryConfigs[`st_${params.chatAreaID}`]) {
-        memoryConfigs[`st_${params.chatAreaID}`] = { id: UUID(), chat_area_id: params.chatAreaID, window_size: 20, auto_compact: false, created_at: now() }
-      }
-      return ok(memoryConfigs[`st_${params.chatAreaID}`])
-    }
-  },
-  {
-    method: 'PUT', path: '/memory/:chatAreaID/short-term',
-    handler({ params, body }) {
-      memoryConfigs[`st_${params.chatAreaID}`] = { id: UUID(), chat_area_id: params.chatAreaID, window_size: body.window_size, auto_compact: body.auto_compact, created_at: now() }
-      return ok(memoryConfigs[`st_${params.chatAreaID}`])
-    }
-  },
-  {
-    method: 'GET', path: '/memory/:chatAreaID/long-term',
-    handler({ params }) {
-      if (!memoryConfigs[`lt_${params.chatAreaID}`]) {
-        memoryConfigs[`lt_${params.chatAreaID}`] = { id: UUID(), chat_area_id: params.chatAreaID, hot_area_size: 10, hot_memory_ttl: 86400, gc_interval_days: 7, created_at: now() }
-      }
-      return ok(memoryConfigs[`lt_${params.chatAreaID}`])
-    }
-  },
-  {
-    method: 'PUT', path: '/memory/:chatAreaID/long-term',
-    handler({ params, body }) {
-      memoryConfigs[`lt_${params.chatAreaID}`] = { id: UUID(), chat_area_id: params.chatAreaID, hot_area_size: body.hot_area_size, hot_memory_ttl: body.hot_memory_ttl, gc_interval_days: body.gc_interval_days ?? 7, created_at: now() }
-      return ok(memoryConfigs[`lt_${params.chatAreaID}`])
     }
   },
 
@@ -1207,26 +1172,4 @@ export const mockHandlers: MockHandler[] = [
     }
   },
 
-  // ============ 记忆同步 ============
-  {
-    method: 'POST', path: '/memory/sync-rag',
-    handler() { return ok({ ready: ragHealthy, synced: 42, failed: 0, total: 42, message: ragHealthy ? '' : 'RAG 未启用，无法同步记忆向量' }) }
-  },
-  {
-    // SSE 流式同步进度：逐批推 {done, failed}，结束推 {total, synced, failed}
-    method: 'GET', path: '/memory/sync-rag/stream',
-    handler() {
-      if (!ragHealthy) return ok({ message: 'RAG 未启用，无法同步记忆向量' })
-      const total = 42
-      return {
-        __sse: true,
-        events: [
-          { done: 10, failed: 0 },
-          { done: 30, failed: 0 },
-          { done: 42, failed: 0 },
-          { total, synced: 42, failed: 0 },
-        ],
-      }
-    }
-  },
 ]

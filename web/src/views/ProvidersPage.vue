@@ -1,7 +1,7 @@
 <template>
   <div>
     <div class="page-header">
-      <div class="page-title">Provider 管理</div>
+      <h1 class="page-title">Provider 管理</h1>
       <div class="page-subtitle">管理 LLM 提供商配置（同类型仅一个 Active）</div>
     </div>
     <div class="d-flex justify-end mb-4">
@@ -387,14 +387,14 @@ const brandColors: Record<string, string> = {
   deepseek: '#4D6BFE',
   zhipu: '#2454FF',
   kimi: '#2A2F3A',
-  alibaba: '#615CEF',
+  alibaba: '#2563EB',
   volcengine: '#1664FF',
   minimax: '#E1483F',
   xiaomi: '#FF6900',
   stepfun: '#0F7B6C',
   tencent: '#0052D9',
   baidu: '#2932E1',
-  siliconflow: '#7C3AED',
+  siliconflow: '#0369A1',
   openai: '#10A37F',
   anthropic: '#D97757',
   gemini: '#4285F4',

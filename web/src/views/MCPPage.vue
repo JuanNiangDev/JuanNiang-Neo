@@ -1,8 +1,7 @@
 <template>
   <div>
     <div class="page-header">
-      <div class="page-title">MCP 服务器管理</div>
-      <div class="page-subtitle">管理 Model Context Protocol 服务器连接</div>
+      <h1 class="page-title">MCP 服务器管理</h1>
     </div>
     <div class="d-flex justify-end mb-4">
       <v-btn color="primary" prepend-icon="mdi-plus" @click="openAdd">新增 MCP</v-btn>

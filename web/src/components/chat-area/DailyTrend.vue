@@ -27,19 +27,19 @@ let observer: ResizeObserver | undefined
 function draw() {
   if (!chart) return
   const colors = theme.current.value.colors
-  const color = props.metric === 'tokens' ? colors.primary : colors.info
+  const color = props.metric === 'tokens' ? colors.primary : colors.accent
   chart.setOption({
     color: [color],
     textStyle: { color: colors['on-surface'] },
     grid: { top: 20, bottom: 28, left: 42, right: 20, containLabel: true },
     tooltip: { trigger: 'axis', valueFormatter: (value: unknown) => value == null ? '未采集' : String(value) },
     xAxis: {
-      type: 'category', boundaryGap: false, data: props.days.map(day => day.date),
+      type: 'category', boundaryGap: true, data: props.days.map(day => day.date),
       axisLabel: { color: colors['on-surface'], formatter: (value: string) => value.slice(5) },
     },
     yAxis: { type: 'value', min: 0, minInterval: 1, axisLabel: { color: colors['on-surface'] } },
     series: [{
-      name: props.title, type: 'line', showSymbol: true, symbolSize: 4,
+      name: props.title, type: 'line', showSymbol: true, symbolSize: 5,
       data: props.days.map(day => day[props.metric]), connectNulls: false,
     }],
   })

@@ -1,10 +1,10 @@
 <template>
   <div>
-    <div class="page-header"><div class="page-title">T2I 配置</div><div class="page-subtitle">Text-to-Image 服务配置与健康状态</div></div>
+    <div class="page-header"><h1 class="page-title">T2I 配置</h1></div>
 
     <v-row>
       <v-col cols="12" md="6">
-        <v-card rounded="lg" elevation="1">
+        <v-card rounded="lg" elevation="1" class="h-md-100">
           <v-card-item><template #title><span class="text-h6 font-weight-bold">配置</span></template></v-card-item>
           <v-card-text>
             <v-form>

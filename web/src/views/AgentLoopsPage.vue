@@ -1,11 +1,11 @@
 <template>
-  <v-container fluid>
-    <div class="d-flex align-center justify-space-between mb-4">
-      <div class="d-flex align-center">
-        <h2 class="text-h5">Agent 循环</h2>
+  <div>
+    <div class="page-header">
+      <div class="d-flex align-center flex-wrap ga-2">
+        <h1 class="page-title">Agent 循环</h1>
         <v-chip v-if="loops.length" class="ml-3" color="primary" size="small" label>{{ loops.length }} 个活跃循环</v-chip>
       </div>
-      <v-btn variant="text" icon="mdi-refresh" @click="fetchLoops" :loading="loading" />
+      <v-btn variant="text" icon="mdi-refresh" aria-label="刷新 Agent 循环" @click="fetchLoops" :loading="loading" />
     </div>
 
     <v-card v-if="loops.length">
@@ -18,7 +18,7 @@
         class="elevation-0"
       >
         <template #item.message_type="{ item }">
-          <v-chip size="small" :color="item.message_type === 'private' ? 'blue' : 'green'" label>
+          <v-chip size="small" :color="item.message_type === 'private' ? 'primary' : 'secondary'" label>
             {{ item.message_type === 'private' ? '私聊' : '群聊' }}
           </v-chip>
         </template>
@@ -28,7 +28,7 @@
           </span>
         </template>
         <template #item.current_tool="{ item }">
-          <v-chip v-if="item.current_tool" size="small" color="orange" variant="tonal" label>
+          <v-chip v-if="item.current_tool" size="small" color="warning" variant="tonal" label>
             <v-icon size="14" class="mr-1">mdi-wrench</v-icon>{{ item.current_tool }}
           </v-chip>
           <span v-else class="text-grey text-caption">思考/生成中…</span>
@@ -45,9 +45,9 @@
     <v-card v-else class="pa-8 d-flex flex-column align-center">
       <v-icon size="48" color="secondary" class="mb-2">mdi-brain</v-icon>
       <div class="text-subtitle-1 text-medium-emphasis">当前没有活跃的 Agent 循环</div>
-      <div class="text-caption text-medium-emphasis mt-1">收到群聊/私聊消息后，正在执行的 ReAct 循环会显示在这里（每 3 秒自动刷新）</div>
+      <div class="text-caption text-medium-emphasis mt-1">每 3 秒刷新</div>
     </v-card>
-  </v-container>
+  </div>
 </template>
 
 <script setup lang="ts">

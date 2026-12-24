@@ -2,7 +2,6 @@
   <div>
     <div class="page-header">
       <div class="page-title"><v-icon class="me-2" color="primary">mdi-image-multiple-outline</v-icon>图床</div>
-      <div class="page-subtitle">机器人图床服务</div>
     </div>
 
     <div class="d-flex img-body">

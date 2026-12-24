@@ -1,10 +1,10 @@
 <template>
   <div>
-    <div class="page-header"><div class="page-title">Webhook 配置</div><div class="page-subtitle">Webhook 适配器配置与状态</div></div>
+    <div class="page-header"><h1 class="page-title">Webhook 配置</h1></div>
 
     <v-row>
       <v-col cols="12" md="6">
-        <v-card rounded="lg" elevation="1">
+        <v-card rounded="lg" elevation="1" class="h-md-100">
           <v-card-item><template #title><span class="text-h6 font-weight-bold">配置</span></template></v-card-item>
           <v-card-text>
             <v-form>
@@ -18,7 +18,7 @@
         </v-card>
       </v-col>
       <v-col cols="12" md="6">
-        <v-card rounded="lg" elevation="1">
+        <v-card rounded="lg" elevation="1" class="h-md-100">
           <v-card-item><template #title><span class="text-h6 font-weight-bold">运行状态</span></template></v-card-item>
           <v-card-text>
             <v-list density="compact">

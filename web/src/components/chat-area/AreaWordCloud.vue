@@ -7,14 +7,20 @@
     </v-card-title>
     <v-card-text>
       <v-progress-linear v-if="loading" indeterminate />
-      <v-alert v-else-if="error" type="error" variant="tonal">加载词云失败</v-alert>
+      <v-alert v-else-if="error" type="error" variant="tonal">
+        加载词云失败
+        <template #append><v-btn variant="text" @click="retry++">重试</v-btn></template>
+      </v-alert>
       <template v-else>
-        <div class="text-caption text-medium-emphasis mb-3">采集始于 {{ areaTime(startedAt) }}。显示至少在 3 条消息中出现的中文词。</div>
+        <div class="text-caption text-medium-emphasis mb-3">采集始于 {{ areaTime(startedAt) }}。至少出现于 3 条消息</div>
         <div v-if="words.length" class="word-cloud">
-          <span v-for="(word, index) in words" :key="word.word" :class="`word word-${index % 3}`" :style="{ fontSize: size(word.count) }">
+          <button v-for="(word, index) in words" :key="word.word" type="button" :class="`word word-${index % 3}`"
+            :style="{ fontSize: size(word.count) }" :aria-label="`${word.word}，${word.count} 条消息`">
             {{ word.word }}
-            <v-tooltip activator="parent" location="top">{{ word.count }} 条消息</v-tooltip>
-          </span>
+            <v-tooltip activator="parent" location="top" open-on-hover open-on-focus open-on-click>
+              {{ word.count }} 条消息
+            </v-tooltip>
+          </button>
         </div>
         <div v-else class="text-medium-emphasis py-8 text-center">该时间范围内暂无足够词频</div>
       </template>
@@ -28,12 +34,13 @@ import { areaRanges, areaTime, chatAreaDetailApi, type AreaWord } from '@/api/ch
 
 const props = defineProps<{ areaId: string }>()
 const days = ref(30)
+const retry = ref(0)
 const loading = ref(true)
 const error = ref(false)
 const words = ref<AreaWord[]>([])
 const startedAt = ref('')
 
-watch(days, async (range, _, onCleanup) => {
+watch([days, retry], async ([range], _, onCleanup) => {
   let current = true
   onCleanup(() => { current = false })
   loading.value = true
@@ -59,7 +66,16 @@ function size(count: number) {
 <style scoped>
 .range { max-width: 160px; }
 .word-cloud { display: flex; flex-wrap: wrap; justify-content: center; align-items: baseline; gap: 0.4rem 1rem; padding: 1.5rem 0.5rem; }
-.word { font-weight: 600; overflow-wrap: anywhere; line-height: 1.35; }
+.word {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+  min-height: 36px;
+  max-width: 100%;
+  padding-inline: 4px;
+  border-radius: 4px;
+}
+.word:hover { background: rgba(var(--v-theme-primary), 0.1); }
 .word-0 { color: rgb(var(--v-theme-primary)); }
 .word-1 { color: rgb(var(--v-theme-info)); }
 .word-2 { color: rgb(var(--v-theme-on-surface)); }

@@ -2,7 +2,6 @@
   <div>
     <div class="page-header">
       <div class="page-title"><v-icon class="me-2" color="primary">mdi-shield-check-outline</v-icon>群管理</div>
-      <div class="page-subtitle">系统级群违规检测：卡片文本化 → RAG 黑白语义匹配（首选）→ LLM 审核兜底，含图片刷屏/复读检测与三级惩罚</div>
     </div>
 
     <!-- 旧插件警告 -->
@@ -226,7 +225,7 @@
                 <span class="text-body-2">{{ item.text }}</span>
               </template>
               <template #item.category="{ item }">
-                <v-chip size="x-small" :color="item.category === 'sensitive' ? 'purple' : 'deep-orange'">
+                <v-chip size="x-small" :color="item.category === 'sensitive' ? 'error' : 'warning'">
                   {{ item.category === 'sensitive' ? '敏感' : '广告' }}
                 </v-chip>
               </template>
@@ -943,7 +942,7 @@ const statCards = computed(() => {
     { label: '刷屏禁言', value: s.mutes, icon: 'mdi-account-cancel-outline', color: 'error' },
     { label: '复读警告', value: s.copy_warns, icon: 'mdi-repeat', color: 'info' },
     { label: '广告违规', value: s.ad, icon: 'mdi-bullhorn-outline', color: 'deep-orange' },
-    { label: '敏感违规', value: s.sensitive, icon: 'mdi-alert-octagon-outline', color: 'purple' },
+    { label: '敏感违规', value: s.sensitive, icon: 'mdi-alert-octagon-outline', color: 'error' },
     { label: '踢出群聊', value: s.kicks, icon: 'mdi-account-remove-outline', color: 'red' },
   ]
 })

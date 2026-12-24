@@ -65,6 +65,12 @@ export interface InteractionDetail extends Interaction {
   events: InteractionEvent[]
 }
 
+export interface EvidenceRecord {
+ id: number; chat_area_id: string; user_id: number; role: string; source: string; source_ref: string
+ content: string; tool_summary?: string; created_at: string; forgotten_at?: string
+ referenced_count: number; redacted: boolean
+}
+
 interface Page<T> {
   list: T[]
   total: number
@@ -82,6 +88,8 @@ export const chatAreaDetailApi = {
   interaction: (area: string, id: string) => client.get<ApiResponse<InteractionDetail>>(path(area, `interactions/${encodeURIComponent(id)}`)),
   archive: (area: string, params: { role?: string; limit: number; offset: number }) =>
     client.get<ApiResponse<Page<ChatRecordResp>>>(path(area, 'archive'), { params }),
+  evidence: (area: string, params: Record<string, unknown>) => client.get<ApiResponse<Page<EvidenceRecord>>>(path(area, 'evidence'), { params }),
+  evidenceDetail: (area: string, id: number) => client.get<ApiResponse<EvidenceRecord>>(path(area, `evidence/${id}`)),
   forgetEvidence: (area: string, id: number, reason: string) =>
     client.post(path(area, `evidence/${id}/forget`), null, { params: { reason } }),
 }

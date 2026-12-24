@@ -1,5 +1,6 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 import DefaultLayout from '@/layouts/DefaultLayout.vue'
+import { useAuthStore } from '@/stores/auth'
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -31,7 +32,7 @@ const router = createRouter({
         { path: 'chat-areas', name: 'ChatAreas', component: () => import('@/views/ChatAreasPage.vue') },
         { path: 'chat-areas/:id', name: 'ChatAreaDetail', component: () => import('@/views/ChatAreaDetailPage.vue') },
         { path: 'chat-records', name: 'ChatRecords', component: () => import('@/views/ChatRecordsPage.vue') },
-        { path: 'memory', name: 'Memory', component: () => import('@/views/MemoryPage.vue') },
+        { path: 'memory', name: 'Memory', redirect: '/memory-v2' },
         { path: 'memory-v2', name: 'MemoryV2', component: () => import('@/views/MemoryV2Page.vue') },
         { path: 'knowledge', name: 'Knowledge', component: () => import('@/views/KnowledgePage.vue') },
         { path: 't2i', name: 'T2I', component: () => import('@/views/T2IPage.vue') },
@@ -54,8 +55,12 @@ const router = createRouter({
 })
 
 router.beforeEach((to, _from, next) => {
+  if (to.path === '/memory-v2' && to.query.memorySection === 'persona') {
+    return next({path:'/prompts', query: {persona:to.query.memoryPanel === 'autobiographical' ? 'autobiographical' : to.query.memoryPanel === 'learned_style' ? 'learned_style' : undefined}})
+  }
   const token = localStorage.getItem('token')
   if (to.meta.requiresAuth !== false && !token) {
+    useAuthStore().returnUrl = to.fullPath
     return next('/login')
   }
   if (to.path === '/login' && token) {

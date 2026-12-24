@@ -1,21 +1,9 @@
 import type { ThemeDefinition } from 'vuetify'
 
-// 两主题共用的语义色——统计/状态色，两态取值一致。
-const sharedColors = {
-  // 统计/状态色（stat-*：图标底、状态点等），品牌级语义，两态通用
-  'stat-pink': '#ff5c8a',
-  'stat-blue': '#60a5fa',
-  'stat-green': '#34d399',
-  'stat-orange': '#fbbf24',
-  'stat-purple': '#a78bfa',
-  'stat-teal': '#2dd4bf',
-}
-
-// 深色主题（默认）— 中性偏冷近黑 + 靛蓝/紫罗兰主色
+// 深色主题
 export const JuanNiangThemeDark: ThemeDefinition = {
   dark: true,
   colors: {
-    ...sharedColors,
     'background': '#0b0d14',
     'surface': '#12151d',
     'surface-bright': '#1a1e2a',
@@ -23,11 +11,12 @@ export const JuanNiangThemeDark: ThemeDefinition = {
     'surface-variant': '#1f2430',
     'on-surface': '#e6e8ee',
     'on-surface-variant': '#9aa1b0',
-    'primary': '#6366f1',
-    'primary-darken-1': '#4f46e5',
+    'primary': '#60a5fa',
+    'on-primary': '#0f172a',
+    'primary-darken-1': '#3b82f6',
     'secondary': '#64748b',
     'secondary-darken-1': '#475569',
-    'accent': '#8b5cf6',
+    'accent': '#93c5fd',
     'error': '#f87171',
     'info': '#60a5fa',
     'success': '#34d399',
@@ -48,11 +37,10 @@ export const JuanNiangThemeDark: ThemeDefinition = {
   },
 }
 
-// 亮色主题 — 清透冷白 + 靛蓝主色（同品牌色系），MD3 分层的 surface 层级
+// 浅色主题
 export const JuanNiangTheme: ThemeDefinition = {
   dark: false,
   colors: {
-    ...sharedColors,
     'background': '#f5f6fa',
     'surface': '#ffffff',
     'surface-bright': '#ffffff',
@@ -60,11 +48,12 @@ export const JuanNiangTheme: ThemeDefinition = {
     'surface-variant': '#eceef5',
     'on-surface': '#1b2233',
     'on-surface-variant': '#5d6678',
-    'primary': '#4f46e5',
-    'primary-darken-1': '#4338ca',
+    'primary': '#2563eb',
+    'on-primary': '#ffffff',
+    'primary-darken-1': '#1d4ed8',
     'secondary': '#64748b',
     'secondary-darken-1': '#475569',
-    'accent': '#7c3aed',
+    'accent': '#0369a1',
     'error': '#dc2626',
     'info': '#2563eb',
     'success': '#059669',
