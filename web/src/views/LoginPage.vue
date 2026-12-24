@@ -4,7 +4,7 @@
     <div class="login-shell">
       <div class="login-brand">
         <img src="/login-logo.webp" alt="" width="1024" height="1024" />
-        <span>JuanNiang-Neo</span>
+        <span class="brand-wordmark login-wordmark">JuanNiang-Neo</span>
       </div>
 
       <section class="auth-panel" aria-labelledby="login-title">
@@ -88,9 +88,16 @@ async function handleLogin() {
 }
 
 .login-page::before {
-  content: ""; position: absolute; inset: 0; background: url("/login-pattern.svg") repeat; opacity: 0.14; pointer-events: none;
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-color: rgb(var(--v-theme-primary));
+  -webkit-mask: url("/login-pattern.svg") 0 0 / 420px 320px repeat;
+  mask: url("/login-pattern.svg") 0 0 / 420px 320px repeat;
+  opacity: 0.28;
+  pointer-events: none;
 }
-:global(html[data-theme='dark'] .login-page::before) { opacity: 0.08; }
+:global(html[data-theme='dark'] .login-page::before) { opacity: 0.3; }
 .login-shell { position: relative; }
 .login-theme-switch {
   z-index: 1;
@@ -131,6 +138,14 @@ async function handleLogin() {
   height: auto;
 }
 
+.login-wordmark {
+  display: inline-block;
+  padding: 0 0.08em 0.12em;
+  max-width: 100%;
+  font-size: clamp(2.2rem, 3.4vw, 2.8rem);
+  line-height: 1.15;
+}
+
 .auth-panel {
   display: grid;
   align-items: center;
@@ -148,6 +163,7 @@ async function handleLogin() {
   .login-shell { grid-template-columns: 1fr; min-height: 0; max-width: 420px; }
   .login-brand { flex-direction: row; gap: 12px; padding: 18px 24px; }
   .login-brand img { width: 56px; }
+  .login-wordmark { font-size: clamp(1.5rem, 7.2vw, 1.85rem); letter-spacing: 0.005em; }
   .auth-panel { padding: 24px; }
 }
 </style>

@@ -11,7 +11,7 @@
     <div class="d-flex align-center ps-4 pe-3 py-3" style="min-height: 64px; gap: 10px; flex-shrink: 0">
       <img v-if="logoExists" src="/login-logo.webp" alt="" style="height: 30px; width: 30px; border-radius: 8px; flex-shrink: 0" @error="logoExists = false" />
       <div class="d-flex flex-column" style="line-height: 1.1">
-        <span class="font-weight-bold" style="color: rgb(var(--v-theme-on-surface)); font-size: 15px; white-space: nowrap">JuanNiang-Neo</span>
+        <span class="brand-wordmark console-wordmark">JuanNiang-Neo</span>
       </div>
     </div>
 

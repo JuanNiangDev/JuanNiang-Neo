@@ -23,6 +23,30 @@
   }
 }
 
+/* ===== 品牌字标 ===== */
+.brand-wordmark {
+  font-family: 'Rajdhani', sans-serif;
+  font-weight: 700;
+  font-style: italic;
+  letter-spacing: 0.015em;
+  white-space: nowrap;
+  color: rgb(var(--v-theme-on-surface));
+  transition: color 280ms ease;
+}
+
+html[data-theme='light'] .brand-wordmark {
+  color: rgb(var(--v-theme-on-surface-variant));
+}
+
+.console-wordmark {
+  font-size: 1.125rem;
+  line-height: 1.15;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand-wordmark { transition: none; }
+}
+
 /* ===== 页面标题 ===== */
 .page-header {
   margin-bottom: clamp(16px, 2.2vw, 26px);

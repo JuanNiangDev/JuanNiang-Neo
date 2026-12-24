@@ -5,7 +5,7 @@
 
     <span v-if="$vuetify.display.mobile || !appStore.sidebarOpen" class="ms-2 d-flex align-center ga-2 text-subtitle-2 font-weight-bold">
       <img src="/login-logo.webp" alt="" width="28" height="28" />
-      JuanNiang-Neo
+      <span class="brand-wordmark console-wordmark">JuanNiang-Neo</span>
     </span>
 
     <v-spacer />
