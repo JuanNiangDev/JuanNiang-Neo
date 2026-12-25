@@ -207,6 +207,11 @@ func (c *Client) DeleteNamespace(ctx context.Context, scoop, namespace string, t
 		return err
 	}
 	defer resp.Body.Close()
+	// 索引是可重建投影：删除已不存在的 tag 已达到目标状态。
+	// 过期状态可能在首次 upsert 前失效，outbox 也会重放删除回执。
+	if resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("API error (%d): %s", resp.StatusCode, string(b))
