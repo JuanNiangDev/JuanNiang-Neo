@@ -21,8 +21,13 @@ type DeferredSend struct {
 // DeferredSendQueue 收集 Agent 任务执行期间工具发起的发送请求，
 // 任务完成后由事件循环统一 Flush，保证"中途不发、执行完再发"。
 type DeferredSendQueue struct {
-	mu    sync.Mutex
-	sends []DeferredSend
+	mu         sync.Mutex
+	sends      []DeferredSend
+	targetType string
+	targetID   int64
+	max        int
+	attempted  int
+	guard      func(context.Context) error
 }
 
 func NewDeferredSendQueue() *DeferredSendQueue {
@@ -93,7 +98,7 @@ type SendReceipt struct {
 	Status    string
 }
 
-func (q *DeferredSendQueue) FlushWithReceipts(_ context.Context, a AdapterProvider) ([]DeferredSend, []SendReceipt) {
+func (q *DeferredSendQueue) FlushWithReceipts(ctx context.Context, a AdapterProvider) ([]DeferredSend, []SendReceipt) {
 	if q == nil {
 		return nil, nil
 	}
@@ -107,26 +112,45 @@ func (q *DeferredSendQueue) FlushWithReceipts(_ context.Context, a AdapterProvid
 	for _, send := range sends {
 		receipt := SendReceipt{Send: send, Status: "skipped"}
 		switch {
+		case q.guard != nil && q.guard(ctx) != nil:
+			receipt.Status = "canceled"
+		case q.max > 0 && (send.MessageType != q.targetType || send.TargetID != q.targetID || q.attempted >= q.max):
+			receipt.Status = "skipped"
 		case send.TargetID <= 0 || isSilenceToolContent(send.Text()):
 		case a == nil:
 			receipt.Status = "failed"
 		default:
+			q.attempted++
 			var err error
 			switch send.MessageType {
 			case "private":
-				receipt.MessageID, err = a.SendPrivateMsg(send.TargetID, send.Message)
+				if sender, ok := a.(interface {
+					SendPrivateMsgContext(context.Context, int64, any) (int64, error)
+				}); ok {
+					receipt.MessageID, err = sender.SendPrivateMsgContext(ctx, send.TargetID, send.Message)
+				} else {
+					receipt.MessageID, err = a.SendPrivateMsg(send.TargetID, send.Message)
+				}
 			case "group":
-				receipt.MessageID, err = a.SendGroupMsg(send.TargetID, send.Message)
+				if sender, ok := a.(interface {
+					SendGroupMsgContext(context.Context, int64, any) (int64, error)
+				}); ok {
+					receipt.MessageID, err = sender.SendGroupMsgContext(ctx, send.TargetID, send.Message)
+				} else {
+					receipt.MessageID, err = a.SendGroupMsg(send.TargetID, send.Message)
+				}
 			default:
 				receipts = append(receipts, receipt)
 				continue
 			}
 			if err != nil {
-				receipt.Status = "failed"
+				receipt.Status = adapter.DeliveryStatus(receipt.MessageID, err)
 				log.Error("延迟发送失败", "target", send.TargetID, "type", send.MessageType, "err", err)
 			} else {
-				receipt.Status = "sent"
-				delivered = append(delivered, send)
+				receipt.Status = adapter.DeliveryStatus(receipt.MessageID, nil)
+				if receipt.Status == "sent" {
+					delivered = append(delivered, send)
+				}
 			}
 		}
 		receipts = append(receipts, receipt)
@@ -247,3 +271,11 @@ func isSilenceToolContent(text string) bool {
 	return strings.Contains(lower, "静默") || strings.Contains(lower, "不回复") || strings.Contains(lower, "不插话") ||
 		strings.Contains(lower, "不响") || strings.Contains(lower, "做空气") || strings.Contains(lower, "装死")
 }
+
+// SetDeliveryPolicy 限制主动轮次投递目标与尝试次数；在执行前配置。
+func (q *DeferredSendQueue) SetDeliveryPolicy(kind string, id int64, max int, guard func(context.Context) error) {
+	q.targetType, q.targetID, q.max, q.guard = kind, id, max, guard
+}
+
+// Attempted 表示是否已有实际发送尝试；失败或回执未知也不能再补发最终回复。
+func (q *DeferredSendQueue) Attempted() bool { return q.attempted > 0 }

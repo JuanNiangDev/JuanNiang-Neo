@@ -138,3 +138,8 @@
     -m "- 调整按钮与背景色阶" \
     -m "- 补充 hover 态边框"
   ```
+
+
+## 群聊主动活跃模块
+
+`internal/groupactivity` 是独立装配的 Postgres 调度/回执模块；默认关闭，经 `HagoCenter.RunGroupActivity` 复用 Eino、审计与 Token 路径。每个沉默周期仅一次、最多两个主动任务、当前群最多一条消息；无真人上下文不继承管理员身份。管理动作只在实际执行边界记录，后台重试证据/Memory V2 投影，绝不重试 QQ 操作。行为、表和 API 见 `docs/group-activity.md`。

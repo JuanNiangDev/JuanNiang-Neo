@@ -144,7 +144,10 @@ func (d *DAO) Legacy(ctx context.Context, area, role string, maxID int64, limit,
 func (d *DAO) FindEvidence(ctx context.Context, area, source, ref, role string) (*models.ChatRecord, error) {
 	var record models.ChatRecord
 	err := d.db.WithContext(ctx).Where("chat_area_id = ? AND source = ? AND source_ref = ? AND role = ?", area, source, ref, role).First(&record).Error
-	return &record, err
+	if err != nil {
+		return nil, err
+	}
+	return &record, nil
 }
 
 func (d *DAO) SaveSnapshot(ctx context.Context, sessionID string, at time.Time, metadata models.JSONMap) error {

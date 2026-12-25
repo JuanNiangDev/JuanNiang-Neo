@@ -9,12 +9,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"JuanNiang-Neo/internal/adapter"
-	"JuanNiang-Neo/internal/agent/tool"
-	"JuanNiang-Neo/internal/memory/modules"
-
 	"github.com/cloudwego/eino/adk"
 	einotool "github.com/cloudwego/eino/components/tool"
+
+	"JuanNiang-Neo/internal/adapter"
+	"JuanNiang-Neo/internal/agent/tool"
+	"JuanNiang-Neo/internal/groupactivity"
+	"JuanNiang-Neo/internal/memory/modules"
 )
 
 // JuanNiangMiddleware 是 Eino ChatModelAgent 的自定义中间件，
@@ -42,6 +43,11 @@ func (m *JuanNiangMiddleware) BeforeAgent(
 ) (context.Context, *adk.ChatModelAgentContext, error) {
 	// 从 context 读取 per-message 指令（由 handleMessage 通过 WithMsgSessionCtx 注入）
 	if sc := GetMsgSessionCtx(ctx); sc != nil {
+		if sc.Activity != nil {
+			if err := sc.Activity.Guard(ctx); err != nil {
+				return ctx, runCtx, err
+			}
+		}
 		if sc.DynamicInstruction != "" {
 			runCtx.Instruction = sc.DynamicInstruction
 		}
@@ -93,15 +99,17 @@ type MsgSessionCtx struct {
 	Admins             []string // 当前消息透传的管理员 QQ 列表（高危工具权限校验用）
 	SessionCtxStr      string   // buildSessionContext 的输出
 	RecentMsgsFn       func(ctx context.Context, msgType string, targetID int64, limit int) ([]string, error)
-	DynamicInstruction string // 注入给 Eino Agent 的系统指令
-	AgentLite          bool   // 精简模式：禁用所有工具
-	StripMarkdown      bool   // 去除 Markdown 格式
-	DisableSplit       bool   // 禁用分段回复
-	LoopID             string // 当前消息对应的 Agent 循环 ID（LoopTracker 用）
-	ChatAreaID         string // Memory V2 namespace 所属 ChatArea
-	MemoryQuery        string // 当前批次归一化查询
+	DynamicInstruction string   // 注入给 Eino Agent 的系统指令
+	AgentLite          bool     // 精简模式：禁用所有工具
+	StripMarkdown      bool     // 去除 Markdown 格式
+	DisableSplit       bool     // 禁用分段回复
+	LoopID             string   // 当前消息对应的 Agent 循环 ID（LoopTracker 用）
+	ChatAreaID         string   // Memory V2 namespace 所属 ChatArea
+	MemoryQuery        string   // 当前批次归一化查询
+	CurrentMessageIDs  []string // 当前输入已包含的消息，避免工作窗口重复注入
 
 	permissionDenied atomic.Bool
+	Activity         *groupactivity.Request
 	Audit            *agentInteraction
 }
 
@@ -122,6 +130,7 @@ func (m *MemoryContextMiddleware) BeforeAgent(ctx context.Context, runCtx *adk.C
 		bundle, err := m.h.MemoryV2.Service.Recall(ctx, modules.RecallRequest{
 			ChatAreaID: sc.ChatAreaID, CurrentUserID: msgUserID(ctx), Query: sc.MemoryQuery,
 			Consumer: modules.ConsumerAgent, TokenBudget: 1400, Timeout: 1500 * time.Millisecond,
+			ExcludeWorkingMessageIDs: sc.CurrentMessageIDs,
 		})
 		if err == nil {
 			memoryContext = recallBundleText(bundle)
@@ -240,6 +249,14 @@ func (m *JuanNiangMiddleware) WrapInvokableToolCall(
 			}()
 		}
 
+		if sc != nil && sc.Activity != nil {
+			if err := sc.Activity.Guard(ctx); err != nil {
+				status = "canceled"
+				summary = "本轮已取消"
+				return summary, err
+			}
+		}
+
 		// 本轮已有工具被权限拒绝：短路所有后续工具调用，
 		// 防止 LLM 改用其它工具（如 send_group_msg）补发"已执行"的假消息
 		if sc != nil && sc.permissionDenied.Load() {
@@ -265,7 +282,16 @@ func (m *JuanNiangMiddleware) WrapInvokableToolCall(
 		}
 
 		// --- 直接执行（所有工具前台同步执行）---
+		action := m.h.prepareManagementAction(ctx, sc, toolName, argsJSON, tCtx.CallID)
 		result, err := endpoint(tool.WithSendToolCall(ctx, tCtx.CallID), argsJSON, opts...)
+		if action != nil {
+			action.Status = "succeeded"
+			if err != nil {
+				action.Status = "failed"
+				action.Error = err.Error()
+			}
+			m.h.RecordGroupAction(ctx, *action)
+		}
 		if err != nil {
 			status = "failed"
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {

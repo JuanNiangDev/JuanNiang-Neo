@@ -19,6 +19,7 @@
       <v-alert v-if="listError" type="error" variant="tonal" class="mb-3">{{ listError }}</v-alert>
       <v-data-table class="scroll-table" :headers="headers" :items="rows" :loading="loading" hide-default-footer :items-per-page="-1" no-data-text="暂无交互">
         <template #item.started_at="{ item }">{{ areaTime(item.started_at) }}</template>
+        <template #item.entry="{ item }">{{ item.entry === 'group_activity' ? '群聊主动活跃' : item.entry === 'react' ? '成员消息' : item.entry || '—' }}</template>
         <template #item.user_id="{ item }">{{ item.user_id || '—' }}</template>
         <template #item.status="{ item }"><v-chip size="small" variant="tonal" :color="statusColor(item.status)">{{ statusText(item.status) }}</v-chip></template>
         <template #item.plugin_name="{ item }">{{ item.plugin_name || '—' }} <span class="text-caption">{{ item.plugin_version }}</span></template>
@@ -39,7 +40,7 @@
           <v-alert v-else-if="detailError" type="error" variant="tonal">{{ detailError }}</v-alert>
           <template v-else-if="detail">
             <div class="mb-4">
-              <strong>{{ detail.plugin_name || 'Agent' }}</strong>
+              <strong>{{ detail.plugin_name || (detail.entry === 'group_activity' ? 'Agent · 群聊主动活跃' : 'Agent') }}</strong>
               <span class="ml-2">{{ detail.plugin_version }} · {{ statusText(detail.status) }} · {{ areaTime(detail.started_at) }}</span>
               <div class="text-caption text-medium-emphasis">{{ detail.id }}<template v-if="detail.kind === 'agent'"> · {{ detail.token_count }} Token</template></div>
             </div>
@@ -125,18 +126,18 @@ onBeforeUnmount(() => { detailVersion++ })
 
 const statusLabels: Record<string, string> = {
   running: '进行中', completed: '完成', failed: '失败', timeout: '超时', denied: '权限拒绝',
-  blocked: '审核拦截', silent: '静默', partial: '部分送达', delivery_failed: '发送失败',
+  canceled: '已取消', unknown: '投递未知', started: '已开始', blocked: '审核拦截', silent: '静默', partial: '部分送达', delivery_failed: '发送失败',
   sent: '已送达', skipped: '跳过', not_executed: '未执行',
 }
-const eventTitles = { input: '用户输入', tool: '工具调用', delivery: '投递结果', execution: '插件执行' }
+const eventTitles = { input: '用户输入', tool: '工具调用', delivery: '投递结果', execution: '插件执行', trigger: '系统触发' }
 const statuses = computed(() => (view.value === 'plugin' ? ['running', 'completed', 'failed'] :
-  ['running', 'completed', 'failed', 'timeout', 'denied', 'blocked', 'silent', 'partial', 'delivery_failed'])
+  ['running', 'completed', 'failed', 'timeout', 'denied', 'blocked', 'silent', 'partial', 'delivery_failed', 'canceled', 'unknown'])
   .map(value => ({ value, title: statusText(value) })))
 const headers = computed(() => [
   { title: '开始时间', key: 'started_at', sortable: false },
   { title: '触发用户', key: 'user_id', sortable: false },
   ...(view.value === 'plugin' ? [{ title: '插件', key: 'plugin_name', sortable: false }, { title: '入口', key: 'entry', sortable: false }] :
-    [{ title: 'Token', key: 'token_count', sortable: false }]),
+    [{ title: '入口', key: 'entry', sortable: false }, { title: 'Token', key: 'token_count', sortable: false }]),
   { title: '状态', key: 'status', sortable: false },
   { title: '', key: 'details', sortable: false },
 ])
@@ -159,7 +160,7 @@ function statusText(status: string) {
 function statusColor(status: string) {
   if (['completed', 'sent'].includes(status)) return 'success'
   if (['failed', 'delivery_failed'].includes(status)) return 'error'
-  if (['timeout', 'denied', 'blocked', 'partial'].includes(status)) return 'warning'
+  if (['timeout', 'denied', 'blocked', 'partial', 'unknown'].includes(status)) return 'warning'
   return status === 'running' ? 'primary' : 'secondary'
 }
 

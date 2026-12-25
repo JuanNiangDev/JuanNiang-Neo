@@ -304,6 +304,14 @@ func (d *Dao) UpsertMemorySources(ctx context.Context, item *modules.MemoryItem,
 	return d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		now := time.Now()
 		normalizeMemoryItem(item, now)
+		if formed, _ := item.Metadata["formation"].(bool); formed && item.PluginPPID == "" {
+			item.FactKey = modules.CanonicalFactKey(item.FactKey)
+			if tx.Dialector.Name() == "postgres" {
+				if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", "formation:"+item.ChatAreaID).Error; err != nil {
+					return err
+				}
+			}
+		}
 		if item.IdempotencyKey != "" {
 			var existing modules.MemoryItem
 			err := tx.Where("idempotency_key = ?", item.IdempotencyKey).First(&existing).Error
@@ -340,18 +348,31 @@ func (d *Dao) UpsertMemorySources(ctx context.Context, item *modules.MemoryItem,
 		}
 
 		if item.FactKey != "" {
-			q := tx.Where("scope = ? AND chat_area_id = ? AND fact_key = ? AND status IN ?",
-				item.Scope, item.ChatAreaID, item.FactKey, []modules.MemoryStatus{modules.StatusActive, modules.StatusDormant})
+			keys := []string{item.FactKey}
+			if formed, _ := item.Metadata["formation"].(bool); formed && item.PluginPPID == "" {
+				item.FactKey = modules.CanonicalFactKey(item.FactKey)
+				keys = modules.FactKeyAliases(item.FactKey)
+			}
+			q := tx.Where("scope = ? AND chat_area_id = ? AND fact_key IN ? AND status IN ?",
+				item.Scope, item.ChatAreaID, keys, []modules.MemoryStatus{modules.StatusActive, modules.StatusDormant})
 			q = q.Where("COALESCE(plugin_ppid, '') = ?", item.PluginPPID)
 			if item.SubjectUserID == nil {
 				q = q.Where("subject_user_id IS NULL")
 			} else {
 				q = q.Where("subject_user_id = ?", *item.SubjectUserID)
 			}
-			var old modules.MemoryItem
-			err := q.Order("version DESC").First(&old).Error
-			if err == nil {
-				if old.Content == item.Content {
+			var previous []modules.MemoryItem
+			if err := q.Order("version DESC, created_at DESC, id ASC").Find(&previous).Error; err != nil {
+				return err
+			}
+			if len(previous) > 0 {
+				old := previous[0]
+				if len(previous) == 1 && old.Content == item.Content {
+					if old.FactKey != item.FactKey {
+						if err := tx.Model(&old).Update("fact_key", item.FactKey).Error; err != nil {
+							return err
+						}
+					}
 					item.ID = old.ID
 					created, createErr := createMemorySources(tx, item.ID, sources)
 					if createErr != nil {
@@ -364,16 +385,18 @@ func (d *Dao) UpsertMemorySources(ctx context.Context, item *modules.MemoryItem,
 						"confidence": item.Confidence, "importance": item.Importance, "expires_at": item.ExpiresAt, "updated_at": now,
 					}).Error
 				}
-				if err := tx.Model(&old).Update("status", modules.StatusSuperseded).Error; err != nil {
+				ids := make([]string, 0, len(previous))
+				for _, row := range previous {
+					ids = append(ids, row.ID)
+				}
+				if err := tx.Model(&modules.MemoryItem{}).Where("id IN ?", ids).Update("status", modules.StatusSuperseded).Error; err != nil {
 					return err
 				}
-				if err := enqueueDeletes(tx, []string{old.ID}); err != nil {
+				if err := enqueueDeletes(tx, ids); err != nil {
 					return err
 				}
 				item.SupersedesID = stringPtr(old.ID)
 				item.Version = old.Version + 1
-			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return err
 			}
 		}
 		if err := tx.Create(item).Error; err != nil {
@@ -692,7 +715,8 @@ func (d *Dao) ListMemory(ctx context.Context, chatAreaID, ppid, executionID, kin
 		q = q.Where("kind = ?", kind)
 	}
 	if status != "" {
-		q = q.Where("status = ?", status)
+		// 展示状态按请求时刻计算，分页总数与结果一致，不等待 GC 改写底表。
+		q = q.Where("CASE WHEN status IN ('active','dormant','candidate') AND expires_at IS NOT NULL AND expires_at <= ? THEN 'expired' ELSE status END = ?", time.Now(), status)
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {

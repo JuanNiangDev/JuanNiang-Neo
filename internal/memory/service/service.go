@@ -559,6 +559,9 @@ collect:
 		if working, err := s.readWorking(ctx, req.ChatAreaID); err == nil {
 			for i := len(working) - 1; i >= 0; i-- {
 				m := working[i]
+				if m.Source == "user" && m.Role == "user" && m.MessageID != "" && slices.Contains(req.ExcludeWorkingMessageIDs, m.MessageID) {
+					continue
+				}
 				if !consumerAllowsWorking(req.Consumer, m) {
 					continue
 				}
@@ -657,7 +660,23 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 	if len(formationMessages) == 0 {
 		return nil
 	}
-	proposals, summary, err := s.formation(ctx, job.ChatAreaID, existing, formationMessages)
+	var proposals []modules.FormationProposal
+	summary := existing
+	evidence := formationMessages
+	if formationHasUserEvidence(formationMessages) {
+		// 少量已覆盖旁听只作为支持证据，便于跨形成批次确认重复黑话。
+		// 它们不推进计数，也不能单独触发第二次模型调用。
+		evidence = appendFormationSupport(formationMessages, messages)
+		proposals, summary, err = s.formation(ctx, job.ChatAreaID, existing, evidence)
+		if err != nil {
+			return err
+		}
+	}
+	// 回复方式只使用有限、可从原文验证的规则，不接受模型借同一来源额外猜测偏好。
+	proposals = slices.DeleteFunc(proposals, func(p modules.FormationProposal) bool { return p.Kind == modules.KindResponseStrategy })
+	// 明确的有限值反馈由原文确定性补齐，避免一条反馈里只学到一个槽位。
+	proposals = append(proposals, explicitResponseStrategies(evidence)...)
+	catalog, err := s.FormationCatalog(ctx, job.ChatAreaID, evidence)
 	if err != nil {
 		return err
 	}
@@ -671,12 +690,16 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 		var sources []modules.MemorySource
 		var strategySource *modules.MemorySource
 		if proposal.Kind == modules.KindResponseStrategy {
-			proposal, strategySource = formResponseStrategy(proposal, formationMessages)
+			proposal, strategySource = formResponseStrategy(proposal, evidence)
 			if strategySource == nil {
 				continue
 			}
 		} else {
-			sources = formationProposalSources(proposal, formationMessages)
+			if !formationSupport(proposal, evidence) {
+				continue
+			}
+			proposal.FactKey = normalizeFormationKey(proposal, catalog)
+			sources = formationProposalSources(proposal, evidence)
 			if len(sources) == 0 {
 				continue
 			}
@@ -690,6 +713,7 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 			Scope: modules.ScopeChatArea, ChatAreaID: job.ChatAreaID, SubjectUserID: proposal.SubjectUserID,
 			Kind: proposal.Kind, Layer: proposal.Layer, FactKey: proposal.FactKey, Content: proposal.Content,
 			Status: modules.StatusActive, Confidence: proposal.Confidence, Importance: proposal.Importance, ExpiresAt: expires,
+			Metadata: modules.JSONMap{"formation": true},
 		}
 		applyPluginOrigin(&item, sources)
 		if err := s.prepareMemoryItem(ctx, &item); err != nil {
@@ -710,12 +734,13 @@ func (s *Service) processFormation(ctx context.Context, job *modules.MemoryForma
 		if err := s.dao.UpsertMemorySources(ctx, &item, sources, chatNamespace(job.ChatAreaID)); err != nil {
 			return err
 		}
+		catalog = append([]modules.MemoryItem{item}, catalog...)
 	}
 	if state == nil {
 		state = &modules.MemoryWorkingState{ChatAreaID: job.ChatAreaID}
 	}
 	if slices.ContainsFunc(formationMessages, func(message modules.WorkingMessage) bool { return !message.ResponseFeedback }) {
-		state.Summary = sanitizeFormationSummary(summary, existing)
+		state.Summary = sanitizeFormationSummary(stripResponseFeedback(summary), stripResponseFeedback(existing))
 	}
 	state.CoveredObservations = covered
 	state.MessageCount += len(formationMessages)
@@ -740,7 +765,10 @@ func formationWindow(state *modules.MemoryWorkingState, messages []modules.Worki
 		}
 	}
 	for _, message := range messages {
-		if allowed, _ := message.Metadata["allow_extract"].(bool); message.Source == "plugin" && !allowed {
+		if managed, _ := message.Metadata["management_event"].(bool); managed {
+			continue
+		}
+		if allowed, ok := message.Metadata["allow_extract"].(bool); (ok && !allowed) || (message.Source == "plugin" && !allowed) {
 			continue
 		}
 		id := message.ObservationID
@@ -821,7 +849,9 @@ func (s *Service) gcLoop() {
 }
 
 func (s *Service) ListPluginMemory(ctx context.Context, ppid, executionID string, limit int) ([]modules.MemoryItem, error) {
-	return s.dao.ListPluginMemory(ctx, ppid, executionID, limit)
+	items, err := s.dao.ListPluginMemory(ctx, ppid, executionID, limit)
+	decorateEffectiveStrength(items, time.Now())
+	return items, err
 }
 
 func (s *Service) DisableMemory(ctx context.Context, id string) error {
@@ -1136,6 +1166,11 @@ func (s *Service) prepareMemoryItem(ctx context.Context, item *modules.MemoryIte
 func decorateEffectiveStrength(items []modules.MemoryItem, now time.Time) {
 	for i := range items {
 		items[i].EffectiveStrength = modules.EffectiveStrength(items[i], now)
+		items[i].EffectiveStatus = items[i].Status
+		if (items[i].Status == modules.StatusActive || items[i].Status == modules.StatusDormant || items[i].Status == modules.StatusCandidate) &&
+			items[i].ExpiresAt != nil && !items[i].ExpiresAt.After(now) {
+			items[i].EffectiveStatus = modules.StatusExpired
+		}
 	}
 }
 
@@ -1358,6 +1393,9 @@ func recallSubjectUserIDs(req modules.RecallRequest) []int64 {
 }
 
 func consumerAllowsItem(consumer modules.Consumer, item modules.MemoryItem) bool {
+	if only, _ := item.Metadata["agent_only"].(bool); only && consumer != modules.ConsumerAgent {
+		return false
+	}
 	if item.Kind == modules.KindRelationship && consumer != modules.ConsumerAgent {
 		return false
 	}
@@ -1371,6 +1409,9 @@ func consumerAllowsItem(consumer modules.Consumer, item modules.MemoryItem) bool
 }
 
 func consumerAllowsWorking(consumer modules.Consumer, message modules.WorkingMessage) bool {
+	if managed, _ := message.Metadata["management_event"].(bool); managed && consumer != modules.ConsumerAgent {
+		return false
+	}
 	if message.ResponseFeedback {
 		return false
 	}

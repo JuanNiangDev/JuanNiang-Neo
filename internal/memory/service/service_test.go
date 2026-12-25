@@ -524,8 +524,8 @@ func TestPluginExecutionAuditAndOutboxRetry(t *testing.T) {
 func TestFormationWorkersSerializeAreaAndParallelizeAreas(t *testing.T) {
 	_, d := newTestService(t)
 	working := &captureWorkingStore{messages: map[string][]modules.WorkingMessage{
-		"area-a": {{Role: "user", Content: "A", CreatedAt: time.Now()}},
-		"area-b": {{Role: "user", Content: "B", CreatedAt: time.Now()}},
+		"area-a": {{Role: "user", Source: "user", Content: "A", CreatedAt: time.Now()}},
+		"area-b": {{Role: "user", Source: "user", Content: "B", CreatedAt: time.Now()}},
 	}}
 	started := make(chan string, 4)
 	release := make(chan struct{})
@@ -619,7 +619,7 @@ func TestFormationPersistsSourcesAndCoveredCursor(t *testing.T) {
 		formationCalls++
 		return []modules.FormationProposal{{
 			Action: "add", Kind: modules.KindGroupCulture, FactKey: "bot_nickname",
-			Content: "本群称机器人为团子", Confidence: 0.9, Importance: 0.8,
+			Content: "本群称机器人为团子", SourceRefs: []string{"m1", "m2"}, Confidence: 0.9, Importance: 0.8,
 		}}, "群友称机器人为团子", nil
 	}
 	svc := NewService(d, working, formation, nil, Config{})
@@ -658,7 +658,7 @@ func TestFormationUsesProposalSourceRefs(t *testing.T) {
 	now := time.Now().Add(-time.Minute)
 	working := &captureWorkingStore{messages: map[string][]modules.WorkingMessage{
 		"area-a": {
-			{Role: "user", Source: "user", Content: "以后叫我小林", MessageID: "101", CreatedAt: now},
+			{Role: "user", Source: "user", Content: "以后叫我小林", UserID: 7, MessageID: "101", CreatedAt: now, Metadata: modules.JSONMap{"chat_record_id": int64(10)}},
 			{Role: "user", Source: "user", Content: "今天天气不错", MessageID: "102", CreatedAt: now.Add(time.Second)},
 		},
 	}}

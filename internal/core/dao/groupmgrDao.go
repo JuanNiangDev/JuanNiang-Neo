@@ -465,3 +465,16 @@ func (d *GroupMgrDAO) StatListPrefix(ctx context.Context, prefix string) ([]mode
 	err := d.db.WithContext(ctx).Where("key LIKE ?", prefix+"%").Order("key ASC").Find(&list).Error
 	return list, err
 }
+
+// ViolationID 关联操作回执到当时的违规记录，不读取违规正文。
+func (d *GroupMgrDAO) ViolationID(ctx context.Context, groupID, userID int64) (*uint, error) {
+	var row models.GroupMgrViolation
+	err := d.db.WithContext(ctx).Select("id").Where("group_id = ? AND user_id = ?", groupID, userID).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &row.ID, nil
+}

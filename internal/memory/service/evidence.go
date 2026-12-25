@@ -43,10 +43,15 @@ func (s *Service) readWorking(ctx context.Context, area string) ([]modules.Worki
 				if content == "" {
 					continue
 				}
+				metadata := make(modules.JSONMap, len(record.Metadata)+1)
+				for k, v := range record.Metadata {
+					metadata[k] = v
+				}
+				metadata["chat_record_id"] = record.ID
 				working = append(working, modules.WorkingMessage{
 					Role: record.Role, Content: content,
 					Source: record.Source, UserID: record.UserID, MessageID: record.SourceRef, CreatedAt: record.CreatedAt,
-					Metadata: modules.JSONMap{"chat_record_id": record.ID},
+					Metadata: metadata,
 				})
 			}
 			for i := range working {

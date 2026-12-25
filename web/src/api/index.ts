@@ -1,4 +1,4 @@
-import client from './client'
+import client, { type ApiResponse } from './client'
 
 // ======== Types ========
 export interface LoginReq { username: string; password: string }
@@ -108,6 +108,7 @@ export interface MemoryV2Item {
   plugin_ppid?: string; plugin_execution_id?: string; expires_at?: string; created_at: string
   strength: number; effective_strength: number; decay_days: number; protection: number
   reinforcement_count: number; pinned_at?: string; dormant_at?: string; grace_expires_at?: string
+  effective_status?: string
 }
 export interface MemoryV2Policy {
   id?: string; scope_key?: string; chat_area_id?: string; working_ttl_seconds: number
@@ -303,6 +304,7 @@ export const logApi = {
 
 // ======== Agent 活跃循环 ========
 export interface AgentLoopResp {
+  entry?: string
   id: string
   chat_area_id: string
   message_type: string
@@ -550,6 +552,57 @@ export interface GroupMgrConfigResp {
   llm_high_risk_prompt: string
 }
 
+export interface GroupActivityConfig {
+  enabled: boolean
+  idle_minutes: number
+  quiet_enabled: boolean
+  quiet_start: string
+  quiet_end: string
+  excluded_groups: number[]
+  extra_prompt: string
+  updated_at?: string
+}
+export interface GroupActivityState {
+  group_id: number
+  chat_area_id: string
+  group_name: string
+  observed_from: string
+  last_member_at?: string
+  present: boolean
+  status: string
+}
+export interface GroupActivityRecord {
+  last_member_at?: string
+  message_id?: number
+  audit?: { events: Array<{ id?: string; kind: string; name?: string; status?: string; content?: string; result?: string; forgotten?: boolean; redacted?: boolean; created_at?: string }> }
+  id: string
+  group_id: number
+  chat_area_id: string
+  group_name: string
+  status: string
+  started_at: string
+  finished_at?: string
+  interaction_id?: string
+  content?: string
+  forgotten: boolean
+  token_count: number
+  error?: string
+}
+export interface GroupManagementAction {
+  id: string
+  group_id: number
+  user_id: number
+  message_id?: number
+  duration?: number
+  kind: string
+  source: string
+  interaction_id?: string
+  status: string
+  error?: string
+  summary: string
+  created_at: string
+}
+
 export interface UpdateGroupMgrConfigReq {
   enabled: boolean
   llm_review: boolean
@@ -666,6 +719,12 @@ export const groupMgrApi = {
   syncAdminsFromAdapter: () => client.post('/group-mgr/admins/sync-from-adapter'),
   stats: (group_id: number) => client.get('/group-mgr/stats', { params: { group_id } }),
   test: (text: string) => client.post('/group-mgr/test', { text }),
+  activityConfig: () => client.get<ApiResponse<GroupActivityConfig>>('/group-mgr/activity/config'),
+  saveActivityConfig: (data: GroupActivityConfig) => client.put<ApiResponse<GroupActivityConfig>>('/group-mgr/activity/config', data),
+  activityGroups: () => client.get<ApiResponse<GroupActivityState[]>>('/group-mgr/activity/groups'),
+  activityRecords: (params?: { group_id?: number; status?: string; from?: string; through?: string; limit?: number; offset?: number }) => client.get<ApiResponse<{ total: number; list: GroupActivityRecord[] }>>('/group-mgr/activity/records', { params }),
+  activityRecord: (id: string) => client.get<ApiResponse<GroupActivityRecord>>(`/group-mgr/activity/records/${id}`),
+  managementActions: (params?: { group_id?: number; user_id?: number }) => client.get<ApiResponse<GroupManagementAction[]>>('/group-mgr/activity/actions', { params }),
   // ----- 加群审核（AI 攒批审核） -----
   joinReviewRequests: () => client.get('/group-mgr/join-review/requests'),
   reviewJoinRequest: (id: number, approve: boolean, reason?: string) =>

@@ -31,6 +31,7 @@ import (
 	"JuanNiang-Neo/internal/core/acl"
 	"JuanNiang-Neo/internal/core/cache"
 	"JuanNiang-Neo/internal/core/dao"
+	"JuanNiang-Neo/internal/groupactivity"
 	memoryv2 "JuanNiang-Neo/internal/memory"
 	memorymodules "JuanNiang-Neo/internal/memory/modules"
 	"JuanNiang-Neo/internal/memory/ragindex"
@@ -66,7 +67,8 @@ type HagoCenter struct {
 	PluginEngine   *pluggin.PluginEngine
 	GroupMgr       *groupmgr.Manager   // 群管理系统功能（Phase 0.5 检测闸门）
 	JoinReview     *joinreview.Manager // 加群请求 AI 攒批审核（Phase 0.6 接管生效群的加群请求）
-	Loops          *LoopTracker        // 当前活跃的 Agent ReAct 循环（监控展示）
+	GroupActivity  *groupactivity.Service
+	Loops          *LoopTracker // 当前活跃的 Agent ReAct 循环（监控展示）
 
 	// Stats 群消息 / Agent 回复统计事件写入器（Loki+Promtail 专用通道，独立于主日志 pipeline）。
 	// nil = 未启用（配置关闭时）；Emit 调用方需判 nil。
@@ -513,6 +515,9 @@ func (h *HagoCenter) isToolAdminOnly(name string) bool {
 
 // Stop 停止 Agent 系统。
 func (h *HagoCenter) Stop() {
+	if h.GroupActivity != nil {
+		_ = h.GroupActivity.Close()
+	}
 	if h.MemoryV2 != nil {
 		_ = h.MemoryV2.ReleaseRuntime()
 	}

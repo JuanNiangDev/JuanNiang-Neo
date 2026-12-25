@@ -30,6 +30,9 @@ type FormationFunc = service.FormationFunc
 type Indexer = service.Indexer
 type DenseHit = service.DenseHit
 
+// StripResponseFeedback 供形成提示词剔除单独学习的应答偏好，原文与工作窗口不变。
+var StripResponseFeedback = service.StripResponseFeedback
+
 type Runtime struct {
 	Service *service.Service
 

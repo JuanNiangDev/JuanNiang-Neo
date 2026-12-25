@@ -308,20 +308,28 @@ func interactionStatus(outcome string, denied, blocked bool, receipts []delivery
 	case blocked:
 		return "blocked"
 	}
-	var sent, failed int
+	var sent, failed, unknown, canceled int
 	for _, receipt := range receipts {
 		switch receipt.Status {
 		case "sent":
 			sent++
 		case "failed":
 			failed++
+		case "unknown":
+			unknown++
+		case "canceled":
+			canceled++
 		}
 	}
 	switch {
-	case sent > 0 && failed > 0:
+	case sent > 0 && (failed > 0 || unknown > 0 || canceled > 0):
 		return "partial"
 	case sent > 0:
 		return "completed"
+	case unknown > 0:
+		return "unknown"
+	case canceled > 0:
+		return "canceled"
 	case failed > 0:
 		return "delivery_failed"
 	default:

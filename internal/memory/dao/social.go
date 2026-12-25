@@ -46,6 +46,7 @@ func (d *Dao) SetMemoryPinned(ctx context.Context, id string, pinned bool) error
 	return d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var item modules.MemoryItem
 		q := tx.Where("id = ? AND status IN ?", id, []modules.MemoryStatus{modules.StatusActive, modules.StatusDormant})
+		q = q.Where("expires_at IS NULL OR expires_at > ?", time.Now())
 		if tx.Dialector.Name() == "postgres" {
 			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
@@ -81,6 +82,7 @@ func (d *Dao) CorrectMemory(ctx context.Context, oldID, content string, source m
 	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var old modules.MemoryItem
 		q := tx.Where("id = ? AND status IN ?", oldID, []modules.MemoryStatus{modules.StatusActive, modules.StatusDormant})
+		q = q.Where("expires_at IS NULL OR expires_at > ?", time.Now())
 		if tx.Dialector.Name() == "postgres" {
 			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
 		}

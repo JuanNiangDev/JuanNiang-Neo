@@ -1120,3 +1120,12 @@ txt 导入黑名单违禁语录（multipart `file`，一行一个，≤1MB/≤20
 | GET | `/memory-v2/status` | 最近 CLI 运行、导入数量、形成及索引队列 |
 
 证据列表支持 `source=user/agent/plugin/groupmgr/legacy`、`status=visible/revoked`、RFC3339 `from/through`（左闭右开）、`limit=1..100` 和非负 `offset`。正文与工具摘要先脱敏再限长；敏感内容仅元数据，已撤销记录正文屏蔽。证据不是仅从 memory_sources 反查的子集，也不受历史归档切换点截断。
+
+
+## 群聊主动活跃与管理记忆
+
+参见 [群聊主动活跃与群管理记忆](group-activity.md)：独立策略、单轮触发、Agent 权限与投递限制、管理回执、Memory V2 事件及 API。
+
+### Memory V2 有效状态
+
+记忆列表的 `effective_status` 按 `expires_at` 与请求时刻计算；`status` 保留数据库生命周期值。`status=active/expired` 筛选和分页计数使用有效状态，GC 执行前也不会将到期条目计入活跃结果。

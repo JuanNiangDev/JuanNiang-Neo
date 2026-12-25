@@ -33,6 +33,7 @@ import (
 	"JuanNiang-Neo/internal/agent/groupmgr"
 	"JuanNiang-Neo/internal/agent/joinreview"
 	"JuanNiang-Neo/internal/agent/prompt"
+	"JuanNiang-Neo/internal/agent/provider"
 	"JuanNiang-Neo/internal/agent/scheduledmsg"
 	"JuanNiang-Neo/internal/agent/stats"
 	"JuanNiang-Neo/internal/api/engine"
@@ -43,6 +44,7 @@ import (
 	"JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/imgstore"
 	"JuanNiang-Neo/internal/core/models"
+	"JuanNiang-Neo/internal/groupactivity"
 	"JuanNiang-Neo/internal/logging"
 	"JuanNiang-Neo/internal/memory/migration"
 	"JuanNiang-Neo/internal/metrics"
@@ -349,6 +351,7 @@ func main() {
 	})
 	// 群管理处罚/刷屏/复读回复也写统计事件（source=groupmgr；未启用统计时为 nil 跳过）
 	gm.SetStats(statsWriter)
+	gm.SetActionRecorder(hago.RecordGroupAction)
 	if err := gm.Init(ctx); err != nil {
 		log.Error("群管理初始化失败", "err", err)
 	} else {
@@ -362,6 +365,43 @@ func main() {
 		log.Error("加群审核初始化失败", "err", err)
 	}
 	hago.JoinReview = jr
+	activityRuntime, activityErr := groupactivity.CreateRuntime(ctx,
+		groupactivity.WithDB(db),
+		groupactivity.WithAutoStart(false),
+		groupactivity.WithDependencies(groupactivity.Dependencies{
+			Groups: func(callCtx context.Context) ([]groupactivity.Group, string, error) {
+				status := adapterProv.Status()
+				if !status.Running || status.ConnCount == 0 || status.SelfID == 0 {
+					return nil, "", fmt.Errorf("adapter is offline")
+				}
+				listed, err := adapterProv.GetGroupListContext(callCtx)
+				if err != nil {
+					return nil, "", err
+				}
+				groups := make([]groupactivity.Group, 0, len(listed))
+				for _, item := range listed {
+					area, err := coreInst.DAO.ChatArea.GetOrCreate(callCtx, models.AreaTypeGroup, item.GroupID)
+					if err != nil {
+						return nil, "", err
+					}
+					groups = append(groups, groupactivity.Group{ID: item.GroupID, Name: item.GroupName, AreaID: area.ID})
+				}
+				return groups, fmt.Sprintf("%d:%d", status.SelfID, status.ConnectionEpoch), nil
+			},
+			Ready: func() bool {
+				return hago.EinoAgent != nil && hago.Providers.SelectModel(provider.ModelTypeText) != nil && adapterProv.Status().ConnCount > 0
+			},
+			Busy:          hago.IsChatAreaBusy,
+			Run:           hago.RunGroupActivity,
+			ProjectAction: hago.ProjectGroupAction,
+		}),
+	)
+	if activityErr != nil {
+		log.Error("活跃群聊模块初始化失败", "err", activityErr)
+	} else {
+		hago.GroupActivity = activityRuntime.Service
+		activityRuntime.Service.Start()
+	}
 	// 系统命令：后注册覆盖插件同名命令（命令树覆盖语义），旧插件停用前不冲突
 	pluginEngine.RegisterBuiltinCommand([]string{"groupstats"}, pluggin.CommandOpts{
 		Description: "查看群管理统计数据（管理员）",
@@ -379,6 +419,7 @@ func main() {
 	svc := service.New(coreInst.DAO, adapterProv, webhookAdapter, pluginEngine)
 	svc.GroupMgr = gm
 	svc.JoinReview = jr
+	svc.GroupActivity = hago.GroupActivity
 	// 插件商店客户端（拉取元数据 / 安装 / 镜像源管理），数据目录持久化配置。
 	svc.StoreClient = pluggin.NewStoreClient("data")
 	svc.ProviderGroup = hago.Providers

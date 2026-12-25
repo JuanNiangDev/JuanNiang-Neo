@@ -59,7 +59,7 @@
               <div class="text-no-wrap">{{ kindLabels[item.kind] || item.kind }} · {{ item.layer === 'long' ? '长期' : '短期' }}</div>
             </td>
             <td>
-              <v-chip variant="tonal" size="x-small" :color="statusColor(item.status)">{{ statusLabel(item.status) }}</v-chip>
+              <v-chip variant="tonal" size="x-small" :color="statusColor(item.effective_status || item.status)">{{ statusLabel(item.effective_status || item.status) }}</v-chip>
               <span class="text-caption ms-1">v{{ item.version }}</span>
             </td>
             <td class="memory-audience text-no-wrap">{{ item.subject_user_id || '区域级' }}</td>
@@ -74,7 +74,7 @@
                 @click="togglePin(item)" />
               <v-btn v-if="editable(item) && item.kind !== 'response_strategy'" icon="mdi-pencil-outline" size="small"
                 aria-label="纠正记忆" variant="text" @click="openAction('correct', $event, item)" />
-              <v-btn v-if="item.status === 'active'" icon="mdi-cancel" size="small" aria-label="禁用记忆" variant="text"
+              <v-btn v-if="(item.effective_status || item.status) === 'active'" icon="mdi-cancel" size="small" aria-label="禁用记忆" variant="text"
                 color="error" @click="openAction('disable', $event, item)" />
             </td>
           </tr>
@@ -376,7 +376,8 @@ function statusColor(status: string) {
 }
 
 function editable(item: MemoryV2Item) {
-  return item.status === 'active' || item.status === 'dormant'
+  const status = item.effective_status || item.status
+  return status === 'active' || status === 'dormant'
 }
 
 function validContent(value: string) {

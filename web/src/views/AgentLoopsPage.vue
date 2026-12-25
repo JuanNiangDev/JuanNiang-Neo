@@ -22,6 +22,7 @@
             {{ item.message_type === 'private' ? '私聊' : '群聊' }}
           </v-chip>
         </template>
+        <template #item.entry="{ item }"><v-chip size="small" :color="item.entry === 'group_activity' ? 'primary' : 'secondary'" variant="tonal">{{ item.entry === 'group_activity' ? '群聊主动活跃' : '成员消息' }}</v-chip></template>
         <template #item.user_msg="{ item }">
           <span class="text-body-2" style="max-width: 260px; display: inline-block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
             {{ item.user_msg || '-' }}
@@ -61,6 +62,7 @@ let timer: ReturnType<typeof setInterval> | null = null
 const headers = [
   { title: '类型', key: 'message_type', width: 80, sortable: false },
   { title: '目标ID', key: 'target_id', width: 110, sortable: false },
+  { title: '触发方式', key: 'entry', width: 140, sortable: false },
   { title: '用户QQ', key: 'user_id', width: 110, sortable: false },
   { title: '用户消息', key: 'user_msg', width: 280, sortable: false },
   { title: '当前工具', key: 'current_tool', width: 160, sortable: false },

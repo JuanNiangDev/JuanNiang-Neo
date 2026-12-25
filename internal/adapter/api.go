@@ -25,6 +25,20 @@ func (p *Adapter) SendGroupMsg(groupID int64, message any) (int64, error) {
 
 // sendMsg 通用消息发送。
 func (p *Adapter) sendMsg(msgType string, id int64, message any) (int64, error) {
+	return p.sendMsgContext(context.Background(), msgType, id, message)
+}
+
+// SendGroupMsgContext 在尚未写入 OneBot 前响应主动轮次取消，已写入的请求不重发。
+func (p *Adapter) SendGroupMsgContext(ctx context.Context, groupID int64, message any) (int64, error) {
+	return p.sendMsgContext(ctx, "group", groupID, message)
+}
+
+// SendPrivateMsgContext 沿用调用方期限发送私聊消息。
+func (p *Adapter) SendPrivateMsgContext(ctx context.Context, userID int64, message any) (int64, error) {
+	return p.sendMsgContext(ctx, "private", userID, message)
+}
+
+func (p *Adapter) sendMsgContext(ctx context.Context, msgType string, id int64, message any) (int64, error) {
 	params := map[string]any{
 		"message_type": msgType,
 		"message":      p.resolveImageAssets(normalizeMessage(message)),
@@ -36,7 +50,7 @@ func (p *Adapter) sendMsg(msgType string, id int64, message any) (int64, error) 
 		params["group_id"] = id
 	}
 
-	rsp, err := p.call("send_msg", params)
+	rsp, err := p.callContext(ctx, "send_msg", params)
 	if err != nil {
 		return 0, err
 	}
@@ -177,6 +191,23 @@ func (p *Adapter) GetGroupInfoContext(ctx context.Context, groupID int64) (*Grou
 // GetGroupList 获取群列表。
 func (p *Adapter) GetGroupList() ([]GroupInfo, error) {
 	return callAndParseSlice[GroupInfo](p, "get_group_list", nil)
+}
+
+// GetGroupListContext 按调用方期限查询群列表。
+func (p *Adapter) GetGroupListContext(ctx context.Context) ([]GroupInfo, error) {
+	rsp, err := p.callContext(ctx, "get_group_list", nil)
+	if err != nil {
+		return nil, err
+	}
+	var groups []GroupInfo
+	data, ok := rsp.Data.(string)
+	if !ok {
+		return nil, fmt.Errorf("get_group_list: unexpected response")
+	}
+	if err := json.Unmarshal([]byte(data), &groups); err != nil {
+		return nil, err
+	}
+	return groups, nil
 }
 
 // GetGroupMemberInfo 获取群成员信息。

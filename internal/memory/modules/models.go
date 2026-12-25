@@ -93,6 +93,7 @@ type MemoryItem struct {
 	FactKey            string         `gorm:"index" json:"fact_key,omitempty"`
 	Content            string         `gorm:"type:text;not null" json:"content"`
 	Status             MemoryStatus   `gorm:"not null;index:idx_memory_scope_status" json:"status"`
+	EffectiveStatus    MemoryStatus   `gorm:"-" json:"effective_status"`
 	Confidence         float64        `gorm:"not null;default:0.5" json:"confidence"`
 	Importance         float64        `gorm:"not null;default:0.5;index" json:"importance"`
 	Version            int            `gorm:"not null;default:1" json:"version"`
@@ -312,14 +313,15 @@ type PluginMemoryProposal struct {
 
 // RecallRequest 强制消费者提供作用域、预算和截止时间。
 type RecallRequest struct {
-	ChatAreaID         string
-	CurrentUserID      int64
-	ParticipantUserIDs []int64
-	Query              string
-	Consumer           Consumer
-	AllowedKinds       []MemoryKind
-	TokenBudget        int
-	Timeout            time.Duration
+	ChatAreaID               string
+	CurrentUserID            int64
+	ParticipantUserIDs       []int64
+	ExcludeWorkingMessageIDs []string // 已在本轮输入中的消息，在计入预算前排除副本
+	Query                    string
+	Consumer                 Consumer
+	AllowedKinds             []MemoryKind
+	TokenBudget              int
+	Timeout                  time.Duration
 }
 
 type RecallEntry struct {
@@ -396,3 +398,11 @@ type MemoryMigrationRun struct {
 }
 
 func (MemoryMigrationRun) TableName() string { return "memory_migration_runs" }
+
+// ManagementEvent 仅由可信群管理执行边界提交，失败操作不能调用。
+type ManagementEvent struct {
+	ID, ChatAreaID, Kind, Content string
+	RecordID, UserID              int64
+	Duration                      int
+	At                            time.Time
+}

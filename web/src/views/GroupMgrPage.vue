@@ -17,6 +17,7 @@
         <v-tab value="phrases"><v-icon class="me-1">mdi-format-list-bulleted-type</v-icon>违禁语录列表</v-tab>
         <v-tab value="violations"><v-icon class="me-1">mdi-clipboard-alert-outline</v-icon>违规记录</v-tab>
         <v-tab value="join-review"><v-icon class="me-1">mdi-account-multiple-check-outline</v-icon>加群审核</v-tab>
+        <v-tab value="activity"><v-icon class="me-1">mdi-chat-processing-outline</v-icon>活跃群聊</v-tab>
       </v-tabs>
       <v-btn color="primary" variant="tonal" prepend-icon="mdi-flask-outline" @click="openTestDialog">链路测试</v-btn>
     </div>
@@ -311,11 +312,25 @@
                 <span v-else class="text-caption text-medium-emphasis">-</span>
               </template>
               <template #item.actions="{ item }">
-                <v-btn icon="mdi-delete-outline" size="x-small" variant="text" color="error" @click="deleteViolation(item)" />
+                <v-btn size="small" variant="text" color="primary" @click="showManagementActions(item)">操作流水</v-btn>
+                <v-btn icon="mdi-delete-outline" size="x-small" variant="text" color="error" aria-label="重置违规记录" @click="deleteViolation(item)" />
               </template>
             </v-data-table>
           </v-card-text>
         </v-card>
+
+        <v-dialog v-model="actionsOpen" max-width="900" scrollable>
+          <v-card title="群管理操作流水"><v-card-subtitle v-if="actionsTarget">群 {{ actionsTarget.group_id }} · QQ {{ actionsTarget.user_id }}</v-card-subtitle>
+            <v-card-text><v-alert v-if="actionsError" type="error" variant="tonal" density="compact" class="mb-3">{{ actionsError }}</v-alert>
+              <v-data-table :headers="managementHeaders" :items="managementActions" :loading="actionsLoading" density="compact" no-data-text="暂无操作流水">
+                <template #item.created_at="{ item }">{{ new Date(item.created_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) }}</template>
+                <template #item.kind="{ item }">{{ managementKind(item.kind) }}</template>
+                <template #item.status="{ item }"><v-chip size="small" :color="item.status === 'succeeded' ? 'success' : 'error'">{{ item.status === 'succeeded' ? '成功' : item.status === 'unknown' ? '结果未知' : '失败' }}</v-chip></template>
+                <template #item.summary="{ item }"><div>{{ item.summary || '证据已撤销或正文已脱敏' }}</div><div v-if="item.error" class="text-caption text-error">{{ item.error }}</div></template>
+              </v-data-table>
+            </v-card-text><v-card-actions class="justify-end"><v-btn variant="text" @click="actionsOpen = false">关闭</v-btn></v-card-actions>
+          </v-card>
+        </v-dialog>
 
         <!-- LLM 原因对话框 -->
         <v-dialog v-model="reasonDialogOpen" max-width="560">
@@ -532,6 +547,9 @@
           </v-card>
         </v-dialog>
       </v-window-item>
+      <v-window-item value="activity">
+        <GroupActivityPanel />
+      </v-window-item>
 
       <!-- ================= 链路测试对话框（Tab 栏最右按钮） ================= -->
       <v-dialog v-model="testDialog" max-width="640">
@@ -619,8 +637,9 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue'
-import { groupMgrApi, pluginApi, chatAreaApi, adapterApi, ragApi, type GroupMgrConfigResp, type GroupMgrSampleResp, type GroupMgrViolationResp, type GroupMgrStatsResp, type GroupMgrTestResp, type ChatAreaResp, type JoinReviewRequestItem, type JoinReviewRecordItem, type JoinReviewConfig } from '@/api'
+import { groupMgrApi, pluginApi, chatAreaApi, adapterApi, ragApi, type GroupManagementAction, type GroupMgrConfigResp, type GroupMgrSampleResp, type GroupMgrViolationResp, type GroupMgrStatsResp, type GroupMgrTestResp, type ChatAreaResp, type JoinReviewRequestItem, type JoinReviewRecordItem, type JoinReviewConfig } from '@/api'
 import { useToastStore } from '@/stores/toast'
+import GroupActivityPanel from '@/components/groupmgr/GroupActivityPanel.vue'
 
 const toastStore = useToastStore()
 
@@ -915,6 +934,19 @@ async function loadViolations() {
   } catch (e: any) {
     toastStore.error(e?.message || '加载违规记录失败')
   }
+}
+
+const actionsOpen = ref(false), actionsLoading = ref(false), actionsError = ref('')
+const actionsTarget = ref<GroupMgrViolationResp>(), managementActions = ref<GroupManagementAction[]>([])
+let actionsSequence = 0
+const managementHeaders = [{ title: '时间', key: 'created_at' }, { title: '来源', key: 'source' }, { title: '操作', key: 'kind' }, { title: '时长（秒）', key: 'duration' }, { title: '结果', key: 'status' }, { title: '说明', key: 'summary' }]
+function managementKind(kind: string) { return ({ mute: '禁言', unmute: '解禁', recall: '撤回', warning: '告知消息', kick: '踢出', whole_ban: '全员禁言', card: '修改名片' } as Record<string, string>)[kind] || kind }
+async function showManagementActions(row: GroupMgrViolationResp) {
+  const seq = ++actionsSequence
+  actionsTarget.value = row; managementActions.value = []; actionsError.value = ''; actionsLoading.value = true; actionsOpen.value = true
+  try { const res = await groupMgrApi.managementActions({ group_id: row.group_id, user_id: row.user_id }); if (seq === actionsSequence) managementActions.value = res.data.data || [] }
+  catch (e: any) { if (seq === actionsSequence) actionsError.value = e?.message || '加载失败' }
+  finally { if (seq === actionsSequence) actionsLoading.value = false }
 }
 
 async function deleteViolation(v: GroupMgrViolationResp) {

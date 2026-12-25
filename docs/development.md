@@ -192,3 +192,8 @@ DTO 转换集中在 `dto/transfer.go`，枚举预定义在 `dto/response.go`。
 - 不要修复 `pluggin` 拼写、不要翻译中英混排的注释/标识符
 
 > 当前记忆与人格实现见 [Memory V2 升级与 Prompt V2](memory-v2-upgrade.md)；旧 Memory V1 调用栈已下线。
+
+
+## 群聊主动活跃与管理记忆
+
+参见 [群聊主动活跃与群管理记忆](group-activity.md)：独立策略、单轮触发、Agent 权限与投递限制、管理回执、Memory V2 事件及 API。

@@ -43,7 +43,7 @@ export interface Interaction {
 }
 
 export interface InteractionEvent {
-  kind: 'input' | 'tool' | 'delivery' | 'execution'
+  kind: 'input' | 'tool' | 'delivery' | 'execution' | 'trigger'
   status?: string
   name?: string
   call_id?: string

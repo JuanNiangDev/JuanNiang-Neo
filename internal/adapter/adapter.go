@@ -257,6 +257,7 @@ func (p *Adapter) Status() ProviderStatus {
 	s.Running = true
 	s.SelfID = p.server.selfID()
 	s.ConnCount = p.server.connCount()
+	s.ConnectionEpoch = p.server.connectionEpoch()
 	s.ConnIDs = p.server.connIDs()
 	s.Conns = p.server.connDetails()
 	return s

@@ -31,6 +31,7 @@ func groupEv(groupID, userID int64, raw string) adapter.Event {
 // 恢复窗口内时间戳并清理过期行（回归：ims: kv 只写不读不清理，无限增长）。
 func TestImgSpamKVCleanup(t *testing.T) {
 	m, gmdao := newTestManager(t, nil)
+	m.adp = &receiptAdapter{moderationAdapter: m.adp}
 	ctx := context.Background()
 	ev := groupEv(100, 200, "[CQ:image,file=abc]")
 	cfg := m.getCfg(ctx)
@@ -67,6 +68,7 @@ func TestImgSpamKVCleanup(t *testing.T) {
 // TestCheckImageSpamWarnThenMute 图片刷屏：首次达阈值警告；警告后继续刷 → 禁言。
 func TestCheckImageSpamWarnThenMute(t *testing.T) {
 	m, gmdao := newTestManager(t, nil)
+	m.adp = &receiptAdapter{moderationAdapter: m.adp}
 	ctx := context.Background()
 	ev := groupEv(100, 200, "[CQ:image,file=abc]")
 
@@ -108,6 +110,7 @@ func TestCheckImageSpamWarnThenMute(t *testing.T) {
 // TestCheckCopySpamTrigger 复读：3 人连续相同纯文本 → 触发警告。
 func TestCheckCopySpamTrigger(t *testing.T) {
 	m, gmdao := newTestManager(t, nil)
+	m.adp = &receiptAdapter{moderationAdapter: m.adp}
 	ctx := context.Background()
 
 	// 用户 1、2 发相同消息：未达阈值不触发；用户 3 触发警告
@@ -290,6 +293,7 @@ func TestLLMReviewPromptWrapsUserText(t *testing.T) {
 // 回归：此前 Process 对管理员整体豁免，管理员刷屏/复读不触发警告与禁言。
 func TestAdminSpamNotExempt(t *testing.T) {
 	m, gmdao := newTestManager(t, nil)
+	m.adp = &receiptAdapter{moderationAdapter: m.adp}
 	ctx := context.Background()
 
 	// 启用群管理（Process 入口要求 cfg.Enabled）
@@ -338,6 +342,7 @@ func TestAdminSpamNotExempt(t *testing.T) {
 // TestWhitelistCommands 白名单命令：加白名单后豁免 + 解豁免恢复 + 豁免清违规。
 func TestWhitelistCommands(t *testing.T) {
 	m, gmdao := newTestManager(t, nil)
+	m.adp = &receiptAdapter{moderationAdapter: m.adp}
 	ctx := context.Background()
 
 	// 违规记录前置

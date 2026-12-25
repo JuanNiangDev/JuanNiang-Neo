@@ -58,12 +58,18 @@ func (m *Manager) checkCopySpam(ctx context.Context, ev adapter.Event, cfg *mode
 	}
 	st.trig = true
 	const copyWarnText = "你们这群人机能不能别刷屏了"
-	_, _ = m.adp.SendGroupMsg(groupID, []adapter.Segment{
+	sentID, sendErr := m.adp.SendGroupMsg(groupID, []adapter.Segment{
 		{Type: "text", Data: map[string]any{"text": copyWarnText}},
 		{Type: "image", Data: map[string]any{"file": imgShuaping2B64}},
 	})
+	status := adapter.DeliveryStatus(sentID, sendErr)
+	if status == "sent" {
+		status = "succeeded"
+	}
+	m.recordAction(ctx, groupID, 0, sentID, 0, "warning", status, copyWarnText, sendErr)
+
 	// 复读警告统计事件（Loki+Promtail 通道；无触发者单一身份，user_id 记 0）
-	if m.stats != nil {
+	if status == "succeeded" && m.stats != nil {
 		if !m.stats.Emit(stats.Event{
 			Timestamp: time.Now(),
 			GroupID:   groupID,
@@ -75,7 +81,9 @@ func (m *Manager) checkCopySpam(ctx context.Context, ev adapter.Event, cfg *mode
 			metrics.ChatStatsDroppedTotal.WithLabelValues("reply").Inc()
 		}
 	}
-	_, _ = m.dao.StatIncr(ctx, gkey(groupID, "stats:copy_warn"))
+	if status == "succeeded" {
+		_, _ = m.dao.StatIncr(ctx, gkey(groupID, "stats:copy_warn"))
+	}
 	metrics.GroupMgrSpamTotal.WithLabelValues("copy").Inc()
 	log.Info("复读触发", "group", groupID, "count", st.count)
 	return true

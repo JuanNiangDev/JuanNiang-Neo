@@ -23,6 +23,7 @@ import (
 	"JuanNiang-Neo/internal/agent/tool"
 	"JuanNiang-Neo/internal/chatarea"
 	"JuanNiang-Neo/internal/core/models"
+	"JuanNiang-Neo/internal/groupactivity"
 	memorymodules "JuanNiang-Neo/internal/memory/modules"
 	"JuanNiang-Neo/internal/metrics"
 	"JuanNiang-Neo/internal/otelx"
@@ -159,6 +160,7 @@ func (h *HagoCenter) processEvent(ctx context.Context, ev adapter.Event) {
 		return
 	}
 	h.observeAreaMessage(ev)
+	h.observeGroupActivity(ctx, ev)
 	// Phase 0.5: 系统级群管理检测（先于所有 Lua 插件，Go 原生）。
 	// consumed=true（图片刷屏/+1复读）直接拦截不进 Agent；
 	// 违禁类已内部处罚（不消费，消息继续流向插件与 Agent）。
@@ -991,12 +993,6 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 	if !execute {
 		return
 	}
-	auditScheduled := false
-	defer func() {
-		if !auditScheduled {
-			h.finishAgentAudit(ctx, auditRun, "failed")
-		}
-	}()
 	for index, ev := range events {
 		sourceRef := ""
 		if ev.Message.MessageID != 0 {
@@ -1010,25 +1006,72 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 		}
 	}
 
+	currentIDs := make([]string, 0, len(events))
+	for _, ev := range events {
+		if ev.Message.MessageID != 0 {
+			currentIDs = append(currentIDs, strconv.FormatInt(ev.Message.MessageID, 10))
+		}
+	}
+	h.executeAgent(ctx, agentExecution{msg: msg, area: chatArea, session: sess, settings: rs, instruction: instruction, sessionContext: sessionCtxStr, query: combinedUserMsg, currentMessageIDs: currentIDs, messages: einoMsgs, audit: auditRun, loopID: loopID, admins: events[len(events)-1].Admins, onOutcome: func(value string) { outcome = value }})
+}
+
+type agentExecution struct {
+	onOutcome                                  func(string)
+	msg                                        *adapter.MessageEvent
+	area                                       *models.ChatArea
+	session                                    *models.Session
+	settings                                   ReplySettings
+	instruction, sessionContext, query, loopID string
+	messages                                   []*einoschema.Message
+	audit                                      *agentInteraction
+	admins                                     []string
+	currentMessageIDs                          []string
+	activity                                   *groupactivity.Request
+}
+
+// executeAgent 复用普通与主动轮次的模型、工具、Token 记账和实际投递链。
+func (h *HagoCenter) executeAgent(ctx context.Context, x agentExecution) groupactivity.Result {
+	msg, chatArea, sess, rs := x.msg, x.area, x.session, x.settings
+	instruction, sessionCtxStr, combinedUserMsg, loopID := x.instruction, x.sessionContext, x.query, x.loopID
+	einoMsgs, auditRun := x.messages, x.audit
+	userID, agentLite, outcome := msg.UserID, rs.AgentLite, "ok"
+	defer func() {
+		if x.onOutcome != nil {
+			x.onOutcome(outcome)
+		}
+	}()
+	result := groupactivity.Result{Status: "failed"}
+	if auditRun != nil {
+		result.InteractionID = auditRun.row.ID
+	}
+	auditScheduled := false
+	defer func() {
+		if !auditScheduled {
+			h.finishAgentAudit(ctx, auditRun, "failed")
+		}
+	}()
+
 	if h.EinoAgent == nil {
 		log.Error("Eino Agent 未就绪")
 		outcome = "error"
-		return
+		return result
 	}
 
 	// 将 per-message 状态注入 context（避免 HagoCenter 共享字段数据竞争）
 	msgCtx := &MsgSessionCtx{
 		Msg:                msg,
-		Admins:             events[len(events)-1].Admins,
+		Admins:             x.admins,
 		SessionCtxStr:      sessionCtxStr,
 		RecentMsgsFn:       h.getRecentMessagesByMsgType,
 		DynamicInstruction: instruction,
 		AgentLite:          agentLite,
 		StripMarkdown:      rs.StripMarkdown,
-		DisableSplit:       false,
+		DisableSplit:       x.activity != nil,
+		Activity:           x.activity,
 		LoopID:             loopID,
 		ChatAreaID:         chatArea.ID,
 		MemoryQuery:        combinedUserMsg,
+		CurrentMessageIDs:  x.currentMessageIDs,
 		Audit:              auditRun,
 	}
 	ctx = WithMsgSessionCtx(ctx, msgCtx)
@@ -1037,6 +1080,9 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 	// 任务执行期间的发送请求（send_* / text_to_image 等）统一入队，
 	// 执行完成后由下方 Flush 统一发送，保证“中途不发、执行完再发”。
 	deferredSends := tool.NewDeferredSendQueue()
+	if x.activity != nil {
+		deferredSends.SetDeliveryPolicy("group", msg.GroupID, 1, x.activity.Guard)
+	}
 	ctx = tool.WithDeferredSendQueue(ctx, deferredSends)
 
 	// ReAct 循环带超时保护：provider 挂起时取消迭代而非永久阻塞。
@@ -1057,6 +1103,7 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 		}
 		if event.Err != nil {
 			log.Error("Eino Agent 错误", "err", event.Err)
+			result.Error = chatarea.CleanText(event.Err.Error(), 300)
 			outcome = "error"
 			if errors.Is(event.Err, context.DeadlineExceeded) {
 				outcome = "timeout"
@@ -1083,6 +1130,9 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 	denied := msgCtx.permissionDenied.Load()
 	if denied {
 		assistantContent = permissionDeniedReply
+		if x.activity != nil {
+			assistantContent = "__NO_REPLY__"
+		}
 		log.Warn("工具权限被拒，最终回复已覆盖为权限说明", "reason", permissionDeniedReply)
 	}
 
@@ -1111,15 +1161,49 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 	// 并行分组模式下（存在 orderedReplier）整体按消息顺序执行，避免多人回复乱序；
 	// 非分组模式直接执行。全局 sendMu 保证跨批次的发送也串行（回复不被插入打断）。
 	finish := func() {
+		if x.activity != nil {
+			if err := x.activity.Guard(ctx); err != nil {
+				result.Status = "canceled"
+				result.Error = err.Error()
+				h.finishAgentAudit(ctx, auditRun, "canceled")
+				return
+			}
+		}
 		var receipts []deliveryReceipt
 		var blocked bool
-		defer func() { h.finishAgentAudit(ctx, auditRun, interactionStatus(outcome, denied, blocked, receipts)) }()
+		defer func() {
+			status := interactionStatus(outcome, denied, blocked, receipts)
+			h.finishAgentAudit(ctx, auditRun, status)
+			result.Status = "silent"
+			if outcome != "ok" {
+				result.Status = "failed"
+			}
+			for _, receipt := range receipts {
+				if receipt.Status == "sent" {
+					result.Status = "sent"
+					result.MessageID = receipt.MessageID
+					break
+				}
+				if receipt.Status == "unknown" {
+					result.Status = "unknown"
+				}
+				if receipt.Status == "failed" {
+					result.Status = "failed"
+				}
+				if receipt.Status == "canceled" {
+					result.Status = "canceled"
+				}
+			}
+			if ctx.Err() != nil && result.Status != "sent" && result.Status != "unknown" {
+				result.Status = "canceled"
+			}
+		}()
 		// 群管理审核闸门（发送前，锁外执行避免持锁等待）：触发本轮 Agent 的群消息
 		// 已被 LLM 判定违规（black）时，丢弃投递到当前群会话的交付消息与最终回复——
 		// 避免"机器人回复了违规消息又被撤回"的观感。审核在途时有限等待终态
 		// （Agent ReAct 通常已覆盖审核时间，多数零等待）；超时/未送审按放行（撤回兜底）。
 		if msg.MessageType == "group" && h.GroupMgr != nil {
-			if blocked = h.GroupMgr.WaitReview(ctx, msg.GroupID, msg.UserID, msg.MessageID, groupmgr.ReviewGateWait); blocked {
+			if blocked = x.activity == nil && h.GroupMgr.WaitReview(ctx, msg.GroupID, msg.UserID, msg.MessageID, groupmgr.ReviewGateWait); blocked {
 				log.Info("群管理审核违规，丢弃 Agent 回复", "message_id", msg.MessageID, "user_id", msg.UserID, "group_id", msg.GroupID)
 				metrics.DroppedTotal.WithLabelValues("gm_verdict_black").Inc()
 				// 移除投递到当前群会话的交付消息（私聊/其他群工具消息保留）
@@ -1137,7 +1221,7 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 		_, toolReceipts := deferredSends.FlushWithReceipts(ctx, h.Adapter)
 		var deliveredToCurrent bool
 		recordedTokens := false
-		recordReply := func(text string) *models.ChatRecord {
+		recordReply := func(text string, messageID int64) *models.ChatRecord {
 			if text == "" {
 				return nil
 			}
@@ -1146,7 +1230,15 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 				tokens = int(totalTokens)
 				recordedTokens = true
 			}
-			record := h.recordChat(ctx, chatArea.ID, userID, "assistant", text, tokens, callsJSON)
+			var record *models.ChatRecord
+			if x.activity != nil {
+				record = h.recordActivityReply(ctx, x.activity.Record, text, messageID, result.InteractionID)
+				if record != nil {
+					result.EvidenceID = &record.ID
+				}
+			} else {
+				record = h.recordChat(ctx, chatArea.ID, userID, "assistant", text, tokens, callsJSON)
+			}
 
 			return record
 		}
@@ -1156,8 +1248,8 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 			var record *models.ChatRecord
 			if result.Status == "sent" && send.MessageType == msg.MessageType && send.TargetID == currentTargetID {
 				deliveredToCurrent = deliveredToCurrent || send.Delivery
-				if send.Delivery {
-					record = recordReply(chatarea.MessageText(send.Message))
+				if send.Delivery || x.activity != nil {
+					record = recordReply(chatarea.MessageText(send.Message), receipt.MessageID)
 				}
 				if record == nil && auditRun != nil {
 					auditCtx, cancel := chatarea.AuditContext(ctx)
@@ -1171,11 +1263,11 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 			h.auditAgentDelivery(ctx, auditRun, receipt, record, len(receipts))
 			receipts = append(receipts, receipt)
 		}
-		if assistantContent != "" && !deliveredToCurrent && !(msg.MessageType == "group" && isSilenceResponse(assistantContent)) {
+		if assistantContent != "" && (x.activity == nil || (outcome == "ok" && !deferredSends.Attempted())) && !deliveredToCurrent && !(msg.MessageType == "group" && isSilenceResponse(assistantContent)) {
 			for _, receipt := range h.sendReply(ctx, msg, assistantContent, rs) {
 				var record *models.ChatRecord
 				if receipt.Status == "sent" {
-					record = recordReply(receipt.Content)
+					record = recordReply(receipt.Content, receipt.MessageID)
 				}
 				h.auditAgentDelivery(ctx, auditRun, receipt, record, len(receipts))
 				receipts = append(receipts, receipt)
@@ -1186,11 +1278,13 @@ func (h *HagoCenter) handleMessage(ctx context.Context, events []adapter.Event, 
 	auditScheduled = true
 
 	// 并行分组模式：发送动作按消息顺序投递
-	if replier := GetOrderedReplier(ctx); replier != nil {
+	if replier := GetOrderedReplier(ctx); replier != nil && x.activity == nil {
 		replier.Enqueue(GetOrderedReplierIndex(ctx), finish)
-		return
+		return result
 	}
 	finish()
+	result.Tokens = totalTokens
+	return result
 }
 
 // cqCodeRegexp 匹配 CQ 码: [CQ:type,key=value,...]
@@ -1226,7 +1320,10 @@ func (h *HagoCenter) sendReply(ctx context.Context, msg *adapter.MessageEvent, c
 	)
 	defer span.End()
 	// AgentLite 与正常模式一致，同样支持分段回复
-	parts := splitMessages(content)
+	parts := []string{content}
+	if sc := GetMsgSessionCtx(ctx); sc == nil || !sc.DisableSplit {
+		parts = splitMessages(content)
+	}
 	// 群回复统计事件（Loki+Promtail 通道）：reply_to 携带触发消息原文，便于按群对应「消息→回复」
 	if msg.MessageType == "group" {
 		metrics.ChatRepliesTotal.WithLabelValues("group").Inc()
@@ -1255,6 +1352,11 @@ func (h *HagoCenter) sendReply(ctx context.Context, msg *adapter.MessageEvent, c
 	)
 	receipts := make([]deliveryReceipt, 0, len(parts))
 	for i, part := range parts {
+		if sc := GetMsgSessionCtx(ctx); sc != nil && sc.Activity != nil {
+			if err := sc.Activity.Guard(ctx); err != nil {
+				return append(receipts, deliveryReceipt{Status: "canceled"})
+			}
+		}
 		// 段间延迟：首段立即发，后续段之间间隔 replySegmentInterval，规避 QQ 风控
 		if i > 0 {
 			log.Debug("sendReply 段间延迟",
@@ -1279,12 +1381,15 @@ func (h *HagoCenter) sendReply(ctx context.Context, msg *adapter.MessageEvent, c
 		receipt := deliveryReceipt{TargetType: msg.MessageType, TargetID: getTargetID(msg), Status: "sent", Name: "reply", Content: part}
 		switch msg.MessageType {
 		case "private":
-			receipt.MessageID, err = h.Adapter.SendPrivateMsg(msg.UserID, segments)
+			receipt.MessageID, err = h.Adapter.SendPrivateMsgContext(ctx, msg.UserID, segments)
 		case "group":
-			receipt.MessageID, err = h.Adapter.SendGroupMsg(msg.GroupID, segments)
+			receipt.MessageID, err = h.Adapter.SendGroupMsgContext(ctx, msg.GroupID, segments)
 		}
 		if err != nil {
-			receipt.Status = "failed"
+			receipt.Status = adapter.DeliveryStatus(receipt.MessageID, err)
+		}
+		if err == nil && receipt.MessageID == 0 {
+			receipt.Status = "unknown"
 		}
 		receipts = append(receipts, receipt)
 		if err != nil {

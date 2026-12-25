@@ -65,7 +65,7 @@ func (d *Dao) EvidenceArea(ctx context.Context, id int64) (string, error) {
 func (d *Dao) RecentWorkingEvidence(ctx context.Context, area string, after time.Time, limit int) ([]models.ChatRecord, error) {
 	var rows []models.ChatRecord
 	err := d.db.WithContext(ctx).Where("chat_area_id = ? AND forgotten_at IS NULL AND created_at > ?", area, after).
-		Where("(source IN ? OR source IS NULL)", []string{"", models.ChatSourceUser, models.ChatSourceAgent}).
+		Where("(source IN ? OR source IS NULL)", []string{"", models.ChatSourceUser, models.ChatSourceAgent, models.ChatSourceGroupMgr}).
 		Where("role IN ?", []string{"user", "assistant"}).Order("created_at DESC, id DESC").Limit(limit).Find(&rows).Error
 	return rows, err
 }

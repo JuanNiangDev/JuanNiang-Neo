@@ -33,6 +33,7 @@ function reset() {
       { id: 'fact', kind: 'fact', content: '周四十五点组会', fact_key: 'meeting_time', subject_user_id: 123456, status: 'active', layer: 'long' },
       { id: 'culture', kind: 'group_culture', content: '群友用“开卷”表示开始讨论。', status: 'active', layer: 'long' },
       { id: 'episode', kind: 'episode', content: '上周一起整理了活动公告。', status: 'dormant', layer: 'short' },
+      { id: 'expired-state', kind: 'state', content: '上一轮游戏已结束', fact_key: 'game_state', status: 'active', layer: 'short', expires_at: '2026-01-01T00:00:00Z' },
       { id: 'private-fact', kind: 'fact', content: '私聊偏好不会在群聊出现。', status: 'active', layer: 'long', chat_area_id: mockPrivate },
     ].map(p => ({ scope: 'chat_area', chat_area_id: mockGroup, version: 1, strength: .8, effective_strength: .8, confidence: .9, importance: .6, reinforcement_count: 2, created_at: created, updated_at: created, ...p })),
     evidence: [
@@ -51,6 +52,20 @@ function reset() {
       { plugin_ppid: '33333333-3333-4333-8333-333333333333', name: '旧插件策略', description: '插件已卸载，策略仍保留', version: '', is_active: false, installed: false, manifest: { output: 'working', long_term: 'explicit' } },
     ],
     outbox: [{ id: 'outbox-1', namespace: 'chat_area:' + mockGroup, operation: 'upsert', status: 'pending', attempts: 0 }, { id: 'outbox-2', namespace: 'chat_area:' + mockGroup, operation: 'delete', status: 'failed', attempts: 2 }],
+    activity: { enabled: false, idle_minutes: 120, quiet_enabled: true, quiet_start: '23:00', quiet_end: '09:00', excluded_groups: [234567], extra_prompt: '', updated_at: created },
+    activity_groups: [
+      { group_id: 123456, chat_area_id: mockGroup, group_name: '卷娘验收群', observed_from: created, last_member_at: '2026-12-24T00:30:00Z', present: true, status: 'disabled' },
+      { group_id: 234567, chat_area_id: 'aaaaaaaa-0000-4000-8000-000000000003', group_name: '话题讨论组', observed_from: created, last_member_at: created, present: true, status: 'disabled' },
+    ],
+    activity_records: [
+      { id: 'cccccccc-0000-4000-8000-000000000001', group_id: 123456, chat_area_id: mockGroup, group_name: '卷娘验收群', last_member_at: '2026-12-23T22:30:00Z', message_id: 98765, status: 'sent', started_at: created, finished_at: created, interaction_id: 'activity-interaction', content: '刚看到大家在聊活动安排，周末也快到了呢。', forgotten: false, token_count: 186 },
+      { id: 'cccccccc-0000-4000-8000-000000000002', group_id: 123456, chat_area_id: mockGroup, group_name: '卷娘验收群', status: 'silent', started_at: created, finished_at: created, content: '', forgotten: false, token_count: 92 },
+      ...Array.from({ length: 24 }, (_, i) => ({ id: `cccccccc-0000-4000-8000-${String(i + 3).padStart(12, '0')}`, group_id: 234567, chat_area_id: 'aaaaaaaa-0000-4000-8000-000000000003', group_name: '话题讨论组', status: ['canceled', 'failed', 'unknown', 'running'][i % 4], started_at: created, last_member_at: '2026-12-23T22:00:00Z', forgotten: false, token_count: i * 7, error: i % 4 === 2 ? 'OneBot 回执超时，未自动重发' : '' })),
+    ],
+    management_actions: [
+      { id: 'moderation-action', group_id: 10001, user_id: 20001, kind: 'mute', source: 'groupmgr', duration: 60, status: 'succeeded', summary: '因图片刷屏禁言成员 20001 60 秒', created_at: created },
+      { id: 'recall-action', group_id: 10001, user_id: 20001, message_id: 123, kind: 'recall', source: 'groupmgr', status: 'failed', error: 'mock recall failure', summary: '撤回违规消息', created_at: created },
+    ],
   }
   state.overrides['33333333-3333-4333-8333-333333333333'] = { plugin_ppid: '33333333-3333-4333-8333-333333333333', output: 'none', long_term: 'explicit' }
 }
@@ -60,6 +75,10 @@ function route(method: string, path: string, handler: (ctx: MockContext) => any)
     if (state.fail_next === method + ' ' + path) { state.fail_next = ''; return err('模拟请求失败，请重试') }
     return handler(ctx)
   } }
+}
+function effectiveMemoryStatus(item: any) {
+  return ['active', 'dormant', 'candidate'].includes(item.status) && item.expires_at && Date.parse(item.expires_at) <= Date.now()
+    ? 'expired' : item.status
 }
 function paged(rows: any[], query: Record<string, string>) {
   const offset = Number(query.offset) || 0, limit = Number(query.limit) || 20
@@ -87,6 +106,31 @@ export const memoryV2Handlers: MockHandler[] = [
     if (body?.old_password !== state.password) return err('原密码错误')
     if ((body?.new_password || '').length < 8) return err('新密码至少 8 位')
     state.password = body.new_password; return ok()
+  }),
+  route('GET', '/group-mgr/activity/config', () => ok(state.activity)),
+  route('PUT', '/group-mgr/activity/config', ({ body }) => {
+    if (!Number.isInteger(body?.idle_minutes) || body.idle_minutes < 1 || body.idle_minutes > 43200) return err('沉默时长需在 1–43200 分钟之间')
+    if (body.quiet_enabled && (!/^\d{2}:\d{2}$/.test(body.quiet_start) || !/^\d{2}:\d{2}$/.test(body.quiet_end) || body.quiet_start === body.quiet_end)) return err('免打扰时间无效')
+    if ((body.extra_prompt || '').length > 4000) return err('附加提示词最多 4000 字')
+    state.activity = { ...state.activity, ...body, excluded_groups: [...new Set((body.excluded_groups || []).map(Number))], updated_at: stamp() }
+    state.activity_groups = state.activity_groups.map((g: any) => ({ ...g, status: state.activity.enabled ? state.activity.excluded_groups.includes(g.group_id) ? 'excluded' : 'waiting' : 'disabled' }))
+    return ok(state.activity)
+  }),
+  route('GET', '/group-mgr/activity/groups', () => ok(state.activity_groups)),
+  route('GET', '/group-mgr/activity/records', ({ query }) => {
+    const rows = state.activity_records.filter((r: any) => (!query.group_id || r.group_id === Number(query.group_id)) && (!query.status || r.status === query.status) && (!query.from || r.started_at >= query.from) && (!query.through || r.started_at < query.through))
+    return paged(rows, query)
+  }),
+  route('GET', '/group-mgr/activity/records/:id', ({ params }) => {
+    const row = state.activity_records.find((r: any) => r.id === params.id)
+    return row ? ok({ ...row, audit: { events: [
+      { kind: 'trigger', name: 'group_activity', status: 'started', result: '连续沉默后主动活跃群聊', created_at: row.started_at },
+      { kind: 'tool', name: 'list_stickers', status: 'completed', result: '未找到合适资源，使用文字', created_at: row.started_at },
+      ...(row.status === 'sent' ? [{ kind: 'delivery', name: 'reply', status: 'sent', content: row.forgotten ? '' : row.content, forgotten: row.forgotten, created_at: row.finished_at }] : []),
+    ] } }) : err('主动轮次不存在')
+  }),
+  route('GET', '/group-mgr/activity/actions', ({ query }) => {
+    return ok(state.management_actions.filter((r: any) => (!query.group_id || r.group_id === Number(query.group_id)) && (!query.user_id || r.user_id === Number(query.user_id))))
   }),
   route('GET', '/overview/daily-token-usage', () => ok(Array.from({length:7},(_,i)=>({date:new Date(Date.parse(created)-i*86400000).toISOString().slice(0,10),tokens:200+i*60})).reverse())),
   route('GET', '/prompts', () => ok(state.prompts)),
@@ -135,7 +179,7 @@ export const memoryV2Handlers: MockHandler[] = [
   }),
   route('GET', '/chat-areas/:id/archive', ({ params, query }) => paged(state.evidence.filter((p: any) => p.chat_area_id === params.id && !p.source), query)),
   route('GET', '/memory-v2/status', () => ok({ imported_legacy_summaries: 2, imported_style_candidates: 1, pending_formation: 1, running_formation: 0, pending_outbox: state.outbox.filter((p: any) => p.status === 'pending').length, running_outbox: 0, failed_outbox: state.outbox.filter((p: any) => p.status === 'failed').length, last_run: { started_at: created, finished_at: created, status: 'completed', added: 4, reused: 1, skipped: 2, failed: 0 } })),
-  route('GET', '/memory-v2/items', ({ query }) => paged(state.items.filter((p: any) => (!query.chat_area_id || p.chat_area_id === query.chat_area_id) && (!query.status || p.status === query.status) && (!query.kind || p.kind === query.kind)), query)),
+  route('GET', '/memory-v2/items', ({ query }) => paged(state.items.map((p: any) => ({ ...p, effective_status: effectiveMemoryStatus(p) })).filter((p: any) => (!query.chat_area_id || p.chat_area_id === query.chat_area_id) && (!query.status || p.effective_status === query.status) && (!query.kind || p.kind === query.kind)), query)),
   route('POST', '/memory-v2/items', ({ body }) => {
     if (body.scope !== 'chat_area' || !body.chat_area_id || !body.content?.trim() || Array.from(body.content).length > 500 ||
       !['fact','profile','episode','relationship','state','group_culture','legacy_summary'].includes(body.kind)) return err('无效记忆内容或类型')

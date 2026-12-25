@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +15,40 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+func TestPostgresFormedAliasConcurrentConvergence(t *testing.T) {
+	db, d := openPostgresMemoryTest(t)
+	ctx := context.Background()
+	area := uuid.NewString()
+	for i, key := range []string{"regular_meeting_time", "meeting_time"} {
+		item := modules.MemoryItem{ID: uuid.NewString(), Scope: modules.ScopeChatArea, ChatAreaID: area, Kind: modules.KindGroupCulture, Status: modules.StatusActive, FactKey: key, Content: "旧例会", Version: i + 1}
+		if err := db.Create(&item).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := range 8 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			key := []string{"regular_meeting_time", "recurring_meeting_time", "meeting_time"}[i%3]
+			item := modules.MemoryItem{Scope: modules.ScopeChatArea, ChatAreaID: area, Kind: modules.KindGroupCulture, FactKey: key, Content: "新例会十一点", Metadata: modules.JSONMap{"formation": true}}
+			errs <- d.UpsertMemory(ctx, &item, nil, "chat_area:"+area)
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, n, err := d.ListMemory(ctx, area, "", "", "", "active", 20, 0)
+	if err != nil || n != 1 || items[0].FactKey != "meeting_time" || items[0].Version != 3 {
+		t.Fatalf("alias uniqueness/version failed: %+v %v", items, err)
+	}
+}
 
 func TestPostgresPluginFactIndexUpgrade(t *testing.T) {
 	db, _ := openPostgresMemoryTest(t)

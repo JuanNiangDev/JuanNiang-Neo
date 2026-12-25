@@ -17,6 +17,7 @@ import (
 
 // wsServer 管理 OneBot11 反向 WebSocket 连接。
 type wsServer struct {
+	epoch    uint64 // 每次连接替换/断开都变化，调度器不能仅依赖机器人 QQ 判断重连。
 	listener net.Listener
 	conns    map[int64]*wsConn
 	mu       sync.RWMutex
@@ -53,6 +54,7 @@ func newWSServer(ctx context.Context, addr, token string, events chan Event) (*w
 	ctx, cancel := context.WithCancel(context.Background())
 
 	s := &wsServer{
+		epoch:    uint64(time.Now().UnixNano()),
 		listener: listener,
 		conns:    make(map[int64]*wsConn),
 		events:   events,
@@ -278,6 +280,7 @@ func (s *wsServer) handleWS(w http.ResponseWriter, r *http.Request, token string
 	if old, ok := s.conns[handshake.SelfID]; ok {
 		old.close()
 	}
+	s.epoch++
 	s.conns[handshake.SelfID] = wsc
 	s.mu.Unlock()
 
@@ -292,6 +295,7 @@ func (s *wsServer) readLoop(wsc *wsConn) {
 		// 不能误删新注册的连接。
 		if s.conns[wsc.selfID] == wsc {
 			delete(s.conns, wsc.selfID)
+			s.epoch++
 		}
 		s.mu.Unlock()
 		wsc.close()
@@ -413,4 +417,10 @@ func isServerClosed(err error) bool {
 func isConnClosed(err error) bool {
 	return websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) ||
 		strings.Contains(err.Error(), "closed network connection")
+}
+
+func (s *wsServer) connectionEpoch() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.epoch
 }
