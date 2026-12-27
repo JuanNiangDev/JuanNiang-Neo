@@ -1645,6 +1645,8 @@ func luaTableToSegments(L *lua.LState, tbl *lua.LTable) []adapter.Segment {
 					seg.Data[k.String()] = string(v.(lua.LString))
 				} else if v.Type() == lua.LTNumber {
 					seg.Data[k.String()] = float64(v.(lua.LNumber))
+				} else if seg.Type == "node" && k.String() == "content" && v.Type() == lua.LTTable {
+					seg.Data["content"] = luaTableToSegments(L, v.(*lua.LTable))
 				}
 			})
 		}
@@ -2094,6 +2096,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		},
 	}
 	L.SetFuncs(obTable, funcs)
+	obTable.RawSetString("supports_nested_forward", lua.LTrue)
 	L.SetGlobal("onebot11", obTable)
 }
 
