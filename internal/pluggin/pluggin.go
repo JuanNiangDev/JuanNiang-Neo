@@ -1627,8 +1627,8 @@ func luaMsgID(v lua.LValue) (int64, error) {
 	}
 }
 
-// luaTableToSegments 将 Lua 的 {{type="text",data={text="hello"}}, ...} 转为 []adapter.Segment
-func luaTableToSegments(L *lua.LState, tbl *lua.LTable) []adapter.Segment {
+// luaTableToSegments 递归转换消息段，转发节点内的图片与顶层图片使用相同的路径解析规则。
+func luaTableToSegments(tbl *lua.LTable, resolveImage func(string) string) []adapter.Segment {
 	var segs []adapter.Segment
 	tbl.ForEach(func(_, segVal lua.LValue) {
 		segTable, ok := segVal.(*lua.LTable)
@@ -1646,9 +1646,12 @@ func luaTableToSegments(L *lua.LState, tbl *lua.LTable) []adapter.Segment {
 				} else if v.Type() == lua.LTNumber {
 					seg.Data[k.String()] = float64(v.(lua.LNumber))
 				} else if seg.Type == "node" && k.String() == "content" && v.Type() == lua.LTTable {
-					seg.Data["content"] = luaTableToSegments(L, v.(*lua.LTable))
+					seg.Data["content"] = luaTableToSegments(v.(*lua.LTable), resolveImage)
 				}
 			})
+		}
+		if file, ok := seg.Data["file"].(string); seg.Type == "image" && ok && file != "" {
+			seg.Data["file"] = resolveImage(file)
 		}
 		segs = append(segs, seg)
 	})
@@ -1664,9 +1667,10 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 	sendAdp := pe.adapter
 
 	// resolveImage 解析图片路径。URL/base64 直接透传，相对路径从插件目录读取并转 base64。
-	// imgs:// 是图床图片引用，由 adapter 发送层统一解析，这里原样透传。
+	// imgs:// 和 stk:// 由 adapter 发送层统一解析。
 	resolveImage := func(path string) string {
-		if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") || strings.HasPrefix(path, "base64://") || strings.HasPrefix(path, "imgs://") {
+		if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") ||
+			strings.HasPrefix(path, "base64://") || strings.HasPrefix(path, "imgs://") || strings.HasPrefix(path, "stk://") {
 			return path
 		}
 		pluginDir := filepath.Join(pe.basePath, pluginName)
@@ -1688,19 +1692,6 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		log.Debug("插件图片处理耗时", "plugin", pluginName, "file", path, "size_bytes", len(data),
 			"read_us", readDur.Microseconds(), "encode_us", encDur.Microseconds(), "total_us", time.Since(t0).Microseconds())
 		return b64
-	}
-
-	// buildSegments 将 Lua table 转为 []Segment，自动解析 image 的 file 字段。
-	buildSegments := func(tbl *lua.LTable) []adapter.Segment {
-		segs := luaTableToSegments(L, tbl)
-		for i := range segs {
-			if segs[i].Type == "image" {
-				if file, ok := segs[i].Data["file"].(string); ok && file != "" {
-					segs[i].Data["file"] = resolveImage(file)
-				}
-			}
-		}
-		return segs
 	}
 
 	// buildForwardNodes 将 Lua 合并转发节点数组转为 []adapter.ForwardNode：
@@ -1730,7 +1721,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			}
 			if c := nt.RawGetString("content"); c != lua.LNil {
 				if ct, ok := c.(*lua.LTable); ok {
-					n.Content = buildSegments(ct)
+					n.Content = luaTableToSegments(ct, resolveImage)
 				} else {
 					n.Content = c.String()
 				}
@@ -1770,7 +1761,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		arg := L.Get(2)
 		var msg any
 		if arg.Type() == lua.LTTable {
-			msg = buildSegments(arg.(*lua.LTable))
+			msg = luaTableToSegments(arg.(*lua.LTable), resolveImage)
 		} else if arg.Type() == lua.LTString {
 			msg = string(arg.(lua.LString))
 		} else {
