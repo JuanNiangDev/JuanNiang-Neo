@@ -1627,31 +1627,60 @@ func luaMsgID(v lua.LValue) (int64, error) {
 	}
 }
 
-// luaTableToSegments 递归转换消息段，转发节点内的图片与顶层图片使用相同的路径解析规则。
-func luaTableToSegments(tbl *lua.LTable, resolveImage func(string) string) []adapter.Segment {
+// 单次发送共用展开上限，避免多个转发节点重复引用同一子表导致内容成倍增长。
+const (
+	maxSegmentDepth = 16
+	maxMessageParts = 4096
+)
+
+type luaSegmentDecoder struct {
+	state        *lua.LState
+	resolveImage func(string) string
+	path         map[*lua.LTable]bool
+	parts        int
+}
+
+func (d *luaSegmentDecoder) countPart() {
+	d.parts++
+	if d.parts > maxMessageParts {
+		d.state.ArgError(2, "转发节点和消息段总数超限")
+	}
+}
+
+func (d *luaSegmentDecoder) decode(tbl *lua.LTable) []adapter.Segment {
+	if d.path[tbl] {
+		d.state.ArgError(2, "消息段存在循环引用")
+	}
+	if len(d.path) >= maxSegmentDepth {
+		d.state.ArgError(2, "消息段嵌套层数超限")
+	}
+	d.path[tbl] = true
+	defer delete(d.path, tbl)
+
 	var segs []adapter.Segment
 	tbl.ForEach(func(_, segVal lua.LValue) {
 		segTable, ok := segVal.(*lua.LTable)
 		if !ok {
 			return
 		}
+		d.countPart()
 		seg := adapter.Segment{Data: make(map[string]any)}
 		if t := segTable.RawGetString("type"); t.Type() == lua.LTString {
 			seg.Type = string(t.(lua.LString))
 		}
-		if d := segTable.RawGetString("data"); d.Type() == lua.LTTable {
-			d.(*lua.LTable).ForEach(func(k, v lua.LValue) {
+		if data, ok := segTable.RawGetString("data").(*lua.LTable); ok {
+			data.ForEach(func(k, v lua.LValue) {
 				if v.Type() == lua.LTString {
 					seg.Data[k.String()] = string(v.(lua.LString))
 				} else if v.Type() == lua.LTNumber {
 					seg.Data[k.String()] = float64(v.(lua.LNumber))
 				} else if seg.Type == "node" && k.String() == "content" && v.Type() == lua.LTTable {
-					seg.Data["content"] = luaTableToSegments(v.(*lua.LTable), resolveImage)
+					seg.Data["content"] = d.decode(v.(*lua.LTable))
 				}
 			})
 		}
 		if file, ok := seg.Data["file"].(string); seg.Type == "image" && ok && file != "" {
-			seg.Data["file"] = resolveImage(file)
+			seg.Data["file"] = d.resolveImage(file)
 		}
 		segs = append(segs, seg)
 	})
@@ -1694,16 +1723,23 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		return b64
 	}
 
+	newDecoder := func(L *lua.LState) *luaSegmentDecoder {
+		return &luaSegmentDecoder{state: L, resolveImage: resolveImage, path: make(map[*lua.LTable]bool)}
+	}
+
 	// buildForwardNodes 将 Lua 合并转发节点数组转为 []adapter.ForwardNode：
 	//   构造节点 {user_id=…, nickname=“…”, content=“文本或消息段数组”}
 	//   引用节点 {id=消息ID}
-	buildForwardNodes := func(tbl *lua.LTable) []adapter.ForwardNode {
-		nodes := make([]adapter.ForwardNode, 0, tbl.Len())
+	buildForwardNodes := func(L *lua.LState) []adapter.ForwardNode {
+		tbl := L.CheckTable(2)
+		decoder := newDecoder(L)
+		nodes := make([]adapter.ForwardNode, 0, min(tbl.Len(), maxMessageParts))
 		tbl.ForEach(func(_, v lua.LValue) {
 			nt, ok := v.(*lua.LTable)
 			if !ok {
 				return
 			}
+			decoder.countPart()
 			var n adapter.ForwardNode
 			if rawID := nt.RawGetString("id"); rawID != lua.LNil {
 				id, err := luaMsgID(rawID)
@@ -1721,7 +1757,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			}
 			if c := nt.RawGetString("content"); c != lua.LNil {
 				if ct, ok := c.(*lua.LTable); ok {
-					n.Content = luaTableToSegments(ct, resolveImage)
+					n.Content = decoder.decode(ct)
 				} else {
 					n.Content = c.String()
 				}
@@ -1761,7 +1797,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		arg := L.Get(2)
 		var msg any
 		if arg.Type() == lua.LTTable {
-			msg = luaTableToSegments(arg.(*lua.LTable), resolveImage)
+			msg = newDecoder(L).decode(arg.(*lua.LTable))
 		} else if arg.Type() == lua.LTString {
 			msg = string(arg.(lua.LString))
 		} else {
@@ -1875,7 +1911,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		//   引用节点 {id=群内已有消息ID}
 		"send_group_forward_msg": func(L *lua.LState) int {
 			groupID := int64(L.CheckNumber(1))
-			nodes := buildForwardNodes(L.CheckTable(2))
+			nodes := buildForwardNodes(L)
 			if len(nodes) == 0 {
 				return pushResult(L, fmt.Errorf("合并转发节点不能为空"))
 			}
@@ -1891,7 +1927,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		},
 		"send_group_forward_msg_sync": func(L *lua.LState) int {
 			groupID := int64(L.CheckNumber(1))
-			nodes := buildForwardNodes(L.CheckTable(2))
+			nodes := buildForwardNodes(L)
 			if len(nodes) == 0 {
 				return pushResult(L, fmt.Errorf("合并转发节点不能为空"))
 			}
@@ -1905,7 +1941,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		},
 		"send_private_forward_msg": func(L *lua.LState) int {
 			userID := int64(L.CheckNumber(1))
-			nodes := buildForwardNodes(L.CheckTable(2))
+			nodes := buildForwardNodes(L)
 			if len(nodes) == 0 {
 				return pushResult(L, fmt.Errorf("合并转发节点不能为空"))
 			}
@@ -1920,7 +1956,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		},
 		"send_private_forward_msg_sync": func(L *lua.LState) int {
 			userID := int64(L.CheckNumber(1))
-			nodes := buildForwardNodes(L.CheckTable(2))
+			nodes := buildForwardNodes(L)
 			if len(nodes) == 0 {
 				return pushResult(L, fmt.Errorf("合并转发节点不能为空"))
 			}

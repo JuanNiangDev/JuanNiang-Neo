@@ -21,6 +21,52 @@ func (f *forwardCapture) SendGroupForwardMsg(_ int64, nodes []adapter.ForwardNod
 	return 1, nil
 }
 
+func TestNestedForwardLimits(t *testing.T) {
+	capture := &forwardCapture{}
+	pe := &PluginEngine{adapter: capture}
+	L := lua.NewState()
+	defer L.Close()
+	pe.injectOneBot11(L, "test")
+	L.SetGlobal("maxDepth", lua.LNumber(maxSegmentDepth))
+	L.SetGlobal("maxParts", lua.LNumber(maxMessageParts))
+	if err := L.DoString(`
+		local function node(t) return {type="node", data={content=t}} end
+		local function rejected(send, input, cause)
+			local ok, err = pcall(send, 123, input)
+			assert(not ok and string.find(tostring(err), cause, 1, true), tostring(err))
+		end
+		local send = onebot11.send_group_forward_msg_sync
+		local cycle = {}
+		cycle[1] = node(cycle)
+		rejected(send, {{content=cycle}}, "循环引用")
+		cycle[1] = node({node(cycle)})
+		rejected(onebot11.send_private_msg_sync, cycle, "循环引用")
+
+		local leaf = {type="text", data={text="shared"}}
+		local deep = {leaf}
+		for i=1,maxDepth do deep = {node(deep)} end
+		rejected(send, {{content=deep}}, "嵌套层数超限")
+		local wide = {}
+		for i=1,maxParts/2 do wide[i] = leaf end
+		rejected(send, {{content=wide}, {content=wide}}, "总数超限")
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if capture.nodes != nil {
+		t.Fatal("invalid input reached the adapter")
+	}
+	if err := L.DoString(`
+		local shared = {{type="text",data={text="shared"}}}
+		local node = {type="node",data={content=shared}}
+		assert(onebot11.send_group_forward_msg_sync(123, {{content={node, node}}}))
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if len(capture.nodes) != 1 || len(capture.nodes[0].Content.([]adapter.Segment)) != 2 {
+		t.Fatal("sibling nodes must be able to share the same content")
+	}
+}
+
 func TestNestedForwardContent(t *testing.T) {
 	capture := &forwardCapture{}
 	pe := &PluginEngine{adapter: capture, basePath: t.TempDir()}
