@@ -19,7 +19,7 @@ type ReplyStrategyConfig struct {
 	BotName            string        `gorm:"default:''" json:"bot_name"`
 	StripMarkdown      bool          `gorm:"default:false" json:"strip_markdown"`          // 是否去除 Agent 消息中的 Markdown 格式
 	AgentLite          bool          `gorm:"default:false" json:"agent_lite"`              // AgentLite 模式：不调用工具/MCP，无 Agent 循环
-	RelevancePrompt    string        `gorm:"type:text;default:''" json:"relevance_prompt"` // 相关性检测自定义提示词（空则用默认）
+	RelevancePrompt    string        `gorm:"type:text;default:''" json:"relevance_prompt"` // 相关性检测补充策略（空则仅用默认）
 	RelevanceModel     string        `gorm:"default:''" json:"relevance_model"`            // 相关性检测使用的 Text Provider ID（空则用默认）
 	RelevanceTimeout   int           `gorm:"default:10" json:"relevance_timeout"`          // 相关性检测超时（秒），含信号量等待与 LLM 调用总预算
 	LLMTimeout         int           `gorm:"default:150" json:"llm_timeout"`               // LLM 请求全局默认等待超时（秒），0=默认 150s

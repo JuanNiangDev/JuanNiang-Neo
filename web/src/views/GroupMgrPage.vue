@@ -2,7 +2,6 @@
   <div>
     <div class="page-header">
       <div class="page-title"><v-icon class="me-2" color="primary">mdi-shield-check-outline</v-icon>群管理</div>
-      <div class="page-subtitle">系统级群违规检测：卡片文本化 → RAG 黑白语义匹配（首选）→ LLM 审核兜底，含图片刷屏/复读检测与三级惩罚</div>
     </div>
 
     <!-- 旧插件警告 -->
@@ -18,6 +17,7 @@
         <v-tab value="phrases"><v-icon class="me-1">mdi-format-list-bulleted-type</v-icon>违禁语录列表</v-tab>
         <v-tab value="violations"><v-icon class="me-1">mdi-clipboard-alert-outline</v-icon>违规记录</v-tab>
         <v-tab value="join-review"><v-icon class="me-1">mdi-account-multiple-check-outline</v-icon>加群审核</v-tab>
+        <v-tab value="activity"><v-icon class="me-1">mdi-chat-processing-outline</v-icon>活跃群聊</v-tab>
       </v-tabs>
       <v-btn color="primary" variant="tonal" prepend-icon="mdi-flask-outline" @click="openTestDialog">链路测试</v-btn>
     </div>
@@ -182,14 +182,14 @@
             </template>
           </v-card-item>
           <v-card-text>
-            <div class="text-caption text-medium-emphasis mb-2">统一检测提示词：LLM 批量判定黑白名单（RAG 均未命中时使用）</div>
+            <div class="text-caption text-medium-emphasis mb-2">审核补充策略：用于增加群级审核范围与示例；不可变安全内核、默认政策和 JSON 契约始终保留</div>
             <v-textarea
               v-model="form.llm_prompt"
               :readonly="!promptEditing"
               :rows="22"
               auto-grow
               :bg-color="promptEditing ? 'surface-variant' : undefined"
-              :hint="promptEditing ? '修改后点击右上角「保存」' : '点击右上角「编辑」后可修改'"
+              :hint="promptEditing ? '填写补充策略后点击右上角「保存」；留空使用默认政策' : '点击右上角「编辑」后可修改补充策略'"
               persistent-hint
             />
           </v-card-text>
@@ -226,7 +226,7 @@
                 <span class="text-body-2">{{ item.text }}</span>
               </template>
               <template #item.category="{ item }">
-                <v-chip size="x-small" :color="item.category === 'sensitive' ? 'purple' : 'deep-orange'">
+                <v-chip size="x-small" :color="item.category === 'sensitive' ? 'error' : 'warning'">
                   {{ item.category === 'sensitive' ? '敏感' : '广告' }}
                 </v-chip>
               </template>
@@ -312,11 +312,25 @@
                 <span v-else class="text-caption text-medium-emphasis">-</span>
               </template>
               <template #item.actions="{ item }">
-                <v-btn icon="mdi-delete-outline" size="x-small" variant="text" color="error" @click="deleteViolation(item)" />
+                <v-btn size="small" variant="text" color="primary" @click="showManagementActions(item)">操作流水</v-btn>
+                <v-btn icon="mdi-delete-outline" size="x-small" variant="text" color="error" aria-label="重置违规记录" @click="deleteViolation(item)" />
               </template>
             </v-data-table>
           </v-card-text>
         </v-card>
+
+        <v-dialog v-model="actionsOpen" max-width="900" scrollable>
+          <v-card title="群管理操作流水"><v-card-subtitle v-if="actionsTarget">群 {{ actionsTarget.group_id }} · QQ {{ actionsTarget.user_id }}</v-card-subtitle>
+            <v-card-text><v-alert v-if="actionsError" type="error" variant="tonal" density="compact" class="mb-3">{{ actionsError }}</v-alert>
+              <v-data-table :headers="managementHeaders" :items="managementActions" :loading="actionsLoading" density="compact" no-data-text="暂无操作流水">
+                <template #item.created_at="{ item }">{{ new Date(item.created_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) }}</template>
+                <template #item.kind="{ item }">{{ managementKind(item.kind) }}</template>
+                <template #item.status="{ item }"><v-chip size="small" :color="item.status === 'succeeded' ? 'success' : 'error'">{{ item.status === 'succeeded' ? '成功' : item.status === 'unknown' ? '结果未知' : '失败' }}</v-chip></template>
+                <template #item.summary="{ item }"><div>{{ item.summary || '证据已撤销或正文已脱敏' }}</div><div v-if="item.error" class="text-caption text-error">{{ item.error }}</div></template>
+              </v-data-table>
+            </v-card-text><v-card-actions class="justify-end"><v-btn variant="text" @click="actionsOpen = false">关闭</v-btn></v-card-actions>
+          </v-card>
+        </v-dialog>
 
         <!-- LLM 原因对话框 -->
         <v-dialog v-model="reasonDialogOpen" max-width="560">
@@ -533,6 +547,9 @@
           </v-card>
         </v-dialog>
       </v-window-item>
+      <v-window-item value="activity">
+        <GroupActivityPanel />
+      </v-window-item>
 
       <!-- ================= 链路测试对话框（Tab 栏最右按钮） ================= -->
       <v-dialog v-model="testDialog" max-width="640">
@@ -620,8 +637,9 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue'
-import { groupMgrApi, pluginApi, chatAreaApi, adapterApi, ragApi, type GroupMgrConfigResp, type GroupMgrSampleResp, type GroupMgrViolationResp, type GroupMgrStatsResp, type GroupMgrTestResp, type ChatAreaResp, type JoinReviewRequestItem, type JoinReviewRecordItem, type JoinReviewConfig } from '@/api'
+import { groupMgrApi, pluginApi, chatAreaApi, adapterApi, ragApi, type GroupManagementAction, type GroupMgrConfigResp, type GroupMgrSampleResp, type GroupMgrViolationResp, type GroupMgrStatsResp, type GroupMgrTestResp, type ChatAreaResp, type JoinReviewRequestItem, type JoinReviewRecordItem, type JoinReviewConfig } from '@/api'
 import { useToastStore } from '@/stores/toast'
+import GroupActivityPanel from '@/components/groupmgr/GroupActivityPanel.vue'
 
 const toastStore = useToastStore()
 
@@ -711,7 +729,7 @@ function buildConfigReq() {
   }
 }
 
-// ---------- 提示词设置（统一检测提示词） ----------
+// ---------- 提示词设置（审核补充策略） ----------
 const promptEditing = ref(false)
 function startEditPrompt() {
   if (promptEditing.value) {
@@ -918,6 +936,19 @@ async function loadViolations() {
   }
 }
 
+const actionsOpen = ref(false), actionsLoading = ref(false), actionsError = ref('')
+const actionsTarget = ref<GroupMgrViolationResp>(), managementActions = ref<GroupManagementAction[]>([])
+let actionsSequence = 0
+const managementHeaders = [{ title: '时间', key: 'created_at' }, { title: '来源', key: 'source' }, { title: '操作', key: 'kind' }, { title: '时长（秒）', key: 'duration' }, { title: '结果', key: 'status' }, { title: '说明', key: 'summary' }]
+function managementKind(kind: string) { return ({ mute: '禁言', unmute: '解禁', recall: '撤回', warning: '告知消息', kick: '踢出', whole_ban: '全员禁言', card: '修改名片' } as Record<string, string>)[kind] || kind }
+async function showManagementActions(row: GroupMgrViolationResp) {
+  const seq = ++actionsSequence
+  actionsTarget.value = row; managementActions.value = []; actionsError.value = ''; actionsLoading.value = true; actionsOpen.value = true
+  try { const res = await groupMgrApi.managementActions({ group_id: row.group_id, user_id: row.user_id }); if (seq === actionsSequence) managementActions.value = res.data.data || [] }
+  catch (e: any) { if (seq === actionsSequence) actionsError.value = e?.message || '加载失败' }
+  finally { if (seq === actionsSequence) actionsLoading.value = false }
+}
+
 async function deleteViolation(v: GroupMgrViolationResp) {
   try {
     await groupMgrApi.deleteViolation(v.id)
@@ -943,7 +974,7 @@ const statCards = computed(() => {
     { label: '刷屏禁言', value: s.mutes, icon: 'mdi-account-cancel-outline', color: 'error' },
     { label: '复读警告', value: s.copy_warns, icon: 'mdi-repeat', color: 'info' },
     { label: '广告违规', value: s.ad, icon: 'mdi-bullhorn-outline', color: 'deep-orange' },
-    { label: '敏感违规', value: s.sensitive, icon: 'mdi-alert-octagon-outline', color: 'purple' },
+    { label: '敏感违规', value: s.sensitive, icon: 'mdi-alert-octagon-outline', color: 'error' },
     { label: '踢出群聊', value: s.kicks, icon: 'mdi-account-remove-outline', color: 'red' },
   ]
 })

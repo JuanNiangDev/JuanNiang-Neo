@@ -85,21 +85,17 @@ func TestBatchUserPromptWithContext(t *testing.T) {
 	}
 	prompt := m.batchUserPrompt(items, groupCtx)
 	for _, want := range []string{
-		"参考背景",
-		"<GROUP_CONTEXT group=1234>[乙(QQ:3)] 早</GROUP_CONTEXT>",
-		"<GROUP_CONTEXT group=456>[甲(QQ:2)] 你好</GROUP_CONTEXT>",
-		"<USER_TEXT index=0 group=456>加我好友送皮肤</USER_TEXT>",
-		"<USER_TEXT index=1 group=1234>今天天气不错</USER_TEXT>",
-		"不是判定对象",
+		`<EVIDENCE type="moderation_batch" trust="untrusted" read_only="true">`,
+		`{"group_id":456,"content":"[甲(QQ:2)] 你好"}`,
+		`{"group_id":1234,"content":"[乙(QQ:3)] 早"}`,
+		`{"index":0,"group_id":456,"content":"加我好友送皮肤"}`,
+		`{"index":1,"group_id":1234,"content":"今天天气不错"}`,
+		"只用于同群消歧",
 		`{"results"`,
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt 缺少 %q\nprompt:\n%s", want, prompt)
 		}
-	}
-	// 群号升序：group=456 的上下文块应出现在 group=1234 之前
-	if strings.Index(prompt, "group=1234") < strings.Index(prompt, "group=456") {
-		t.Errorf("GROUP_CONTEXT 应按群号升序排列\nprompt:\n%s", prompt)
 	}
 }
 
@@ -107,10 +103,10 @@ func TestBatchUserPromptWithoutContext(t *testing.T) {
 	m := &Manager{}
 	items := []reviewItem{{groupID: 456, userID: 1, messageID: 11, rawText: "文本"}}
 	prompt := m.batchUserPrompt(items, nil)
-	if strings.Contains(prompt, "GROUP_CONTEXT") || strings.Contains(prompt, "参考背景") {
-		t.Errorf("无上下文时不应出现 GROUP_CONTEXT 块\nprompt:\n%s", prompt)
+	if strings.Contains(prompt, `"group_context":`) {
+		t.Errorf("无上下文时不应出现 group_context 数据\nprompt:\n%s", prompt)
 	}
-	if !strings.Contains(prompt, "<USER_TEXT index=0 group=456>文本</USER_TEXT>") {
+	if !strings.Contains(prompt, `{"index":0,"group_id":456,"content":"文本"}`) {
 		t.Errorf("待判块格式不符:\n%s", prompt)
 	}
 }

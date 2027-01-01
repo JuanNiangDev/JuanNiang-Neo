@@ -10,8 +10,9 @@ import (
 
 // EinoModelAdapter wraps a Provider as Eino's model.ToolCallingChatModel.
 type EinoModelAdapter struct {
-	provider Provider
-	tools    []*schema.ToolInfo
+	provider     Provider
+	tools        []*schema.ToolInfo
+	observeUsage func(context.Context, int)
 }
 
 // Compile-time interface check.
@@ -20,6 +21,13 @@ var _ model.ToolCallingChatModel = (*EinoModelAdapter)(nil)
 // NewEinoModelAdapter creates a new Eino-compatible model adapter from a Provider.
 func NewEinoModelAdapter(p Provider) *EinoModelAdapter {
 	return &EinoModelAdapter{provider: p}
+}
+
+// WithUsageObserver 返回仅对该适配器调用计量的副本。
+func (a *EinoModelAdapter) WithUsageObserver(observe func(context.Context, int)) *EinoModelAdapter {
+	copy := *a
+	copy.observeUsage = observe
+	return &copy
 }
 
 // Generate calls the underlying provider's Chat method and returns an Eino message.
@@ -32,6 +40,9 @@ func (a *EinoModelAdapter) Generate(ctx context.Context, input []*schema.Message
 		return nil, err
 	}
 
+	if a.observeUsage != nil {
+		a.observeUsage(ctx, resp.TokenUsage)
+	}
 	return providerRespToEino(resp), nil
 }
 
@@ -64,8 +75,9 @@ func (a *EinoModelAdapter) Stream(ctx context.Context, input []*schema.Message, 
 // The original adapter is not modified, making this safe for concurrent use.
 func (a *EinoModelAdapter) WithTools(tools []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
 	return &EinoModelAdapter{
-		provider: a.provider,
-		tools:    tools,
+		provider:     a.provider,
+		tools:        tools,
+		observeUsage: a.observeUsage,
 	}, nil
 }
 

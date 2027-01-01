@@ -90,10 +90,10 @@ M.json = json
 --       ob.send_group_msg(gid, {{type="music", data={type="custom", url=跳转链接,
 --           audio=音频直链, title=歌名, image=封面, content=歌手}}})
 ---@class jn.OneBot11
----@field send_private_msg fun(user_id: number, message: string|table, reply_to?: number): boolean, string? 异步发送私聊消息，不阻塞（reply_to=引用回复的消息ID，可选）
----@field send_group_msg fun(group_id: number, message: string|table, reply_to?: number): boolean, string? 异步发送群消息，不阻塞（reply_to=引用回复的消息ID，可选）
----@field send_private_msg_sync fun(user_id: number, message: string|table, reply_to?: number): boolean, string? 同步发送私聊消息，等待结果（reply_to=引用回复的消息ID，可选）
----@field send_group_msg_sync fun(group_id: number, message: string|table, reply_to?: number): boolean, string? 同步发送群消息，等待结果（reply_to=引用回复的消息ID，可选）
+---@field send_private_msg fun(user_id: number, message: string|table, options?: number|jn.SendOptions): boolean, string? 异步发送私聊；数字兼容旧 reply_to
+---@field send_group_msg fun(group_id: number, message: string|table, options?: number|jn.SendOptions): boolean, string? 异步发送群消息；数字兼容旧 reply_to
+---@field send_private_msg_sync fun(user_id: number, message: string|table, options?: number|jn.SendOptions): boolean, string? 同步发送私聊消息
+---@field send_group_msg_sync fun(group_id: number, message: string|table, options?: number|jn.SendOptions): boolean, string? 同步发送群消息
 ---@field send_group_forward_msg fun(group_id: number, nodes: table[]): boolean, string? 异步发送群合并转发（转发卡片），不阻塞；nodes 为节点数组：构造节点 {user_id=…, nickname=“…”, content=“文本或消息段数组”} / 引用节点 {id=群内已有消息ID}
 ---@field send_group_forward_msg_sync fun(group_id: number, nodes: table[]): number, string? 同步发送群合并转发，返回 message_id
 ---@field get_forward_msg_sync fun(forward_id: string): table[]?, string? 读取合并转发内层节点 [{id,name,uin,content}]；content 可能是消息段数组，也可能是纯文本字符串（go-cqhttp 兼容）
@@ -121,6 +121,10 @@ M.json = json
 ---@field get_status fun(): table, string?
 ---@field get_version_info fun(): table, string?
 M.onebot11 = onebot11
+
+---@class jn.SendOptions
+---@field reply_to number|string? 引用回复消息 ID
+---@field memory "working"|"none"? 是否将发送成功的结果写入当前 ChatArea 工作记忆
 
 -- ====================================================================
 -- http HTTP 请求 (需要 http 权限)
@@ -177,6 +181,21 @@ M.sql = {
 ---@field del fun(key: string): boolean, string?
 ---@field exists fun(key: string): number
 M.cache = cache
+
+-- ====================================================================
+-- memory 结构化对话记忆 (需要 memory 权限)
+-- ====================================================================
+---@class jn.MemoryProposal
+---@field kind "fact"|"episode"|"state"
+---@field content string 最多 500 字，不得包含密码、Token、验证码等敏感数据
+---@field dedupe_key string 插件内稳定幂等键
+---@field ttl_seconds number? episode/state 应提供；state 必须提供
+---@field subject_user_id number? 当前聊天内的主体 QQ
+---@field importance number? 0~1
+
+---@class jn.Memory
+---@field remember fun(proposal: jn.MemoryProposal): boolean, string? 提交当前 execution/ChatArea 的长期记忆候选
+M.memory = memory
 
 -- ====================================================================
 -- t2i 文生图 (需要 t2i 权限)
@@ -281,7 +300,7 @@ M.sandbox = sandbox
 ---@field list_runtime_providers fun(): table[], string?
 ---@field switch_provider fun(id: string): boolean, string?
 ---@field get_current_chat_area fun(): jn.ChatArea
----@field compact_memory fun(): string, string?
+---@field compact_memory fun(): string, string? 立即排队当前会话的 V2 压缩，返回受理结果
 M.agent = agent
 
 -- ====================================================================

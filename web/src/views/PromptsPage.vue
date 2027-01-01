@@ -1,520 +1,223 @@
 <template>
   <div>
     <div class="page-header">
-      <div class="page-title">Prompt 管理</div>
-      <div class="page-subtitle">管理 System / Personality / Custom Prompt</div>
+      <h1 class="page-title">Prompt 管理</h1>
+      <v-btn prepend-icon="mdi-code-json" variant="tonal" :loading="previewLoading" @click="openPreview">编译预览</v-btn>
     </div>
-    <div class="d-flex justify-end mb-4"><v-btn color="primary" prepend-icon="mdi-plus" @click="openAdd">新增 Prompt</v-btn></div>
-    <v-data-table :headers="headers" :items="items" :loading="loading">
-      <template #item.name="{ item }">
-        <span>{{ displayName(item) }}</span>
-        <v-chip v-if="item.is_system" size="x-small" variant="flat" color="secondary" class="ml-2">系统</v-chip>
-      </template>
-      <template #item.type="{ item }">
-        <v-chip size="small" variant="tonal" :color="typeColor(item.type)">{{ typeLabel(item.type) }}</v-chip>
-      </template>
-      <template #item.is_active="{ item }">
-        <v-switch :model-value="item.is_active" color="primary" density="compact" hide-details :disabled="item.is_system" @update:model-value="(v) => toggle(item.id, !!v)" />
-      </template>
-      <template #item.content="{ item }">
-        <div class="content-preview text-caption">{{ item.content?.slice(0, 80) }}{{ (item.content?.length ?? 0) > 80 ? '…' : '' }}</div>
-      </template>
-      <template #item.actions="{ item }">
-        <v-btn icon="mdi-eye" size="small" variant="text" color="info" @click="openView(item)" />
-        <v-btn icon="mdi-pencil" size="small" variant="text" color="primary" :disabled="item.is_system" @click="openEdit(item)" />
-        <v-btn icon="mdi-delete" size="small" variant="text" color="error" :disabled="item.is_system" @click="confirmDelete(item)" />
-      </template>
-    </v-data-table>
+    <v-tabs :model-value="tab" @update:model-value="switchTab" class="settings-tabs mb-3" aria-label="提示词分类">
+      <v-tab value="persona">人格提示词</v-tab>
+      <v-tab value="other">其他提示词</v-tab>
+    </v-tabs>
+    <v-tabs v-if="tab === 'persona'" :model-value="personaLayer" @update:model-value="switchLayer" density="compact" class="mb-4" aria-label="人格提示词分类">
+      <v-tab value="core">核心人格</v-tab>
+      <v-tab value="learned_style">表达风格</v-tab>
+      <v-tab value="autobiographical">自传记忆</v-tab>
+    </v-tabs>
 
-    <!-- 查看 / 编辑 弹窗（左右 1:2 布局） -->
-    <v-dialog v-model="detailDialog" max-width="1100">
-      <v-card rounded="lg" class="prompt-detail-card">
-        <v-card-title class="d-flex align-center justify-space-between pa-4">
-          <span>{{ dialogMode === 'view' ? '查看 Prompt' : dialogMode === 'edit' ? '编辑 Prompt' : '新增 Prompt' }}</span>
-          <v-btn icon="mdi-close" size="small" variant="text" @click="detailDialog = false" />
-        </v-card-title>
-        <v-divider />
-        <v-card-text class="pa-0">
-          <v-row no-gutters>
-            <!-- 左侧：名称 + 类型 (1 份) -->
-            <v-col cols="4" class="left-panel pa-4">
-              <div class="text-caption text-medium-emphasis mb-2">名称</div>
-              <v-text-field
-                v-if="dialogMode !== 'view'"
-                v-model="form.name"
-                density="compact"
-                variant="outlined"
-                placeholder="请输入名称"
-                hide-details
-                class="mb-4"
-              />
-              <div v-else class="text-h6 font-weight-bold mb-4">{{ displayName(form) }}</div>
+    <PersonaTable v-if="tab === 'persona' && personaLayer !== 'core'" :key="personaLayer"
+      :layer="personaLayer" :title="personaLayer === 'learned_style' ? '表达风格' : '自传记忆'" />
+    <v-card v-else variant="outlined" class="settings-card">
+      <div class="settings-card-heading">
+        <h2>{{ tab === 'persona' ? '核心人格' : '其他提示词' }}</h2>
+        <v-btn prepend-icon="mdi-plus" color="primary" variant="flat" size="small" @click="openEditor()">新增</v-btn>
+      </div>
+      <v-card-text v-if="tab === 'other'" class="pb-0">
+        <v-select v-model="typeFilter" :items="typeOptions" label="类型" density="compact" hide-details class="type-filter mb-3" />
+      </v-card-text>
+      <v-alert v-if="error" type="error" variant="tonal" density="compact" class="ma-4">
+        {{ error }} <v-btn variant="text" @click="load">重试</v-btn>
+      </v-alert>
+      <v-data-table :items="filtered" :headers="headers" :loading="loading" class="scroll-table prompt-table" no-data-text="暂无提示词">
+        <template #item.name="{ item }">{{ item.is_system ? '系统行为内核' : item.name }}</template>
+        <template #item.content="{ item }"><div class="prompt-content-preview">{{ item.content }}</div></template>
+        <template #item.type="{ item }">{{ item.type === 'system' ? item.is_system ? 'System' : 'System（历史）' : item.type === 'custom' ? 'Custom' : '核心人格' }}</template>
+        <template #item.is_active="{ item }">
+          <v-chip size="small" variant="tonal" :color="item.is_system || item.is_active ? 'success' : 'secondary'">{{ item.is_system ? '系统锁定' : item.is_active ? '生效' : '停用' }}</v-chip>
+        </template>
+        <template #item.source="{ item }">{{ item.source || '管理员' }}</template>
+        <template #item.created_at="{ item }">{{ areaTime(item.created_at) }}</template>
+        <template #item.updated_at="{ item }">{{ areaTime(item.updated_at) }}</template>
+        <template #item.actions="{ item }">
+          <div class="d-flex text-no-wrap">
+            <v-btn variant="text" size="small" color="primary" @click="openEditor(item)">查看详情</v-btn>
+            <v-btn variant="text" size="small" :disabled="item.is_system" :loading="busy === item.id"
+              @click="toggle(item)">{{ item.is_active ? '停用' : '启用' }}</v-btn>
+            <v-btn variant="text" size="small" color="error" :disabled="item.is_system" @click="deleting = item">删除</v-btn>
+          </div>
+        </template>
+      </v-data-table>
+    </v-card>
 
-              <div class="text-caption text-medium-emphasis mb-2">类型</div>
-              <v-select
-                v-if="dialogMode !== 'view'"
-                v-model="form.type"
-                :items="typeOptions"
-                item-title="label"
-                item-value="value"
-                density="compact"
-                variant="outlined"
-                hide-details
-                class="mb-4"
-              />
-              <div v-else>
-                <v-chip size="small" variant="tonal" :color="typeColor(form.type)">{{ typeLabel(form.type) }}</v-chip>
-                <v-chip v-if="form.is_system" size="small" variant="flat" color="secondary" class="ml-2">系统锁定</v-chip>
-              </div>
+    <v-dialog v-model="dialog" max-width="900" :persistent="saving" aria-labelledby="prompt-editor-title">
+      <v-card>
+        <v-form :disabled="saving" @submit.prevent="save">
+          <v-card-title id="prompt-editor-title">{{ draft.id ? '提示词详情' : '新增提示词' }}</v-card-title>
+          <v-card-text>
+            <v-text-field v-model="draft.name" label="名称" :readonly="draft.is_system" />
+            <v-textarea v-model="draft.content" label="内容" :readonly="draft.is_system" rows="13" class="prompt-editor" />
+            <v-alert v-if="draft.type === 'system' && !draft.is_system" type="info" variant="tonal" density="compact" class="mb-3">
+              历史 System 提示词仍按原顺序生效；保存后转为 Custom。
+            </v-alert>
+            <v-switch v-if="!draft.is_system" v-model="draft.is_active" label="启用" hide-details />
+            <div v-if="draft.id" class="text-caption text-medium-emphasis mt-3">
+              来源 {{ draft.source || '管理员' }} · 更新于 {{ areaTime(draft.updated_at) }}
+            </div>
+            <v-alert v-if="dialogError" type="error" variant="tonal" density="compact" class="mt-3">{{ dialogError }}</v-alert>
+          </v-card-text>
+          <v-card-actions class="justify-end">
+            <v-btn variant="text" :disabled="saving" @click="dialog = false">{{ draft.is_system ? '关闭' : '取消' }}</v-btn>
+            <v-btn v-if="!draft.is_system" type="submit" color="primary" variant="flat" :loading="saving">保存</v-btn>
+          </v-card-actions>
+        </v-form>
+      </v-card>
+    </v-dialog>
 
-              <div v-if="dialogMode === 'view'" class="mt-6">
-                <div class="text-caption text-medium-emphasis mb-1">创建时间</div>
-                <div class="text-body-2">{{ formatTime(form.created_at) }}</div>
-              </div>
-
-              <div v-if="dialogMode !== 'view'" class="mt-4">
-                <v-switch v-model="form.is_active" label="激活" color="primary" density="compact" hide-details />
-              </div>
-            </v-col>
-
-            <!-- 右侧：内容 (2 份) -->
-            <v-col cols="8" class="right-panel pa-4">
-              <div class="d-flex align-center justify-space-between mb-2">
-                <div class="text-caption text-medium-emphasis">内容</div>
-                <div v-if="dialogMode === 'view'" class="text-caption text-medium-emphasis">Markdown 渲染预览</div>
-                <div v-else class="text-caption text-medium-emphasis">Markdown 源码编辑（等宽编辑器）</div>
-              </div>
-
-              <!-- 查看模式：markdown 渲染 -->
-              <div v-if="dialogMode === 'view'" class="markdown-viewer" v-html="renderedContent" />
-
-              <!-- 编辑模式：类 VSCode 编辑器 -->
-              <div v-else class="code-editor-wrapper">
-                <div class="code-editor">
-                  <div class="line-numbers" ref="lineNumbersRef">
-                    <div v-for="n in lineCount" :key="n" class="line-num">{{ n }}</div>
-                  </div>
-                  <textarea
-                    ref="editorRef"
-                    v-model="form.content"
-                    class="code-textarea"
-                    spellcheck="false"
-                    @scroll="onEditorScroll"
-                    @input="updateLineNumbers"
-                    placeholder="在此输入提示词内容（支持 Markdown）"
-                  />
-                </div>
-              </div>
-            </v-col>
-          </v-row>
+    <v-dialog :model-value="Boolean(deleting)" max-width="430" :persistent="saving" @update:model-value="value => { if (!value) deleting = undefined }">
+      <v-card>
+        <v-card-title>删除提示词</v-card-title>
+        <v-card-text>
+          删除「{{ deleting?.name }}」后将不再注入主 Agent。
+          <v-alert v-if="deleteError" type="error" variant="tonal" density="compact" class="mt-3">{{ deleteError }}</v-alert>
         </v-card-text>
-        <v-divider />
-        <v-card-actions class="pa-4">
-          <v-spacer />
-          <v-btn variant="text" @click="detailDialog = false">{{ dialogMode === 'view' ? '关闭' : '取消' }}</v-btn>
-          <v-btn v-if="dialogMode !== 'view'" color="primary" variant="tonal" @click="handleSave" :loading="saving">保存</v-btn>
+        <v-card-actions class="justify-end">
+          <v-btn variant="text" :disabled="saving" @click="deleting = undefined">取消</v-btn>
+          <v-btn color="error" variant="flat" :loading="saving" @click="remove">删除</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
 
-    <v-dialog v-model="deleteDialog" max-width="400">
-      <v-card rounded="lg"><v-card-title>确认删除</v-card-title><v-card-text>确定要删除此 Prompt 吗？</v-card-text>
-        <v-card-actions><v-spacer /><v-btn variant="text" @click="deleteDialog = false">取消</v-btn><v-btn color="error" variant="tonal" @click="handleDelete" :loading="deleting">删除</v-btn></v-card-actions></v-card>
+    <v-dialog v-model="previewOpen" max-width="1000" aria-labelledby="prompt-preview-title">
+      <v-card>
+        <v-card-title class="d-flex align-center">
+          <span id="prompt-preview-title">静态系统指令编译预览</span><v-spacer />
+          <v-btn icon="mdi-close" variant="text" aria-label="关闭预览" @click="previewOpen = false" />
+        </v-card-title>
+        <v-card-text v-if="preview">
+          <div class="d-flex flex-wrap ga-2 mb-3">
+            <v-chip size="small">版本 {{ preview.version }}</v-chip>
+            <v-chip size="small">约 {{ preview.estimated_tokens }} tokens</v-chip>
+            <v-chip size="small">{{ preview.runes }} 字符</v-chip>
+          </div>
+          <v-alert v-for="warning in preview.warnings" :key="warning" type="warning" variant="tonal" density="compact" class="mb-2">{{ warning }}</v-alert>
+          <v-textarea :model-value="preview.content" readonly rows="18" class="prompt-editor" />
+        </v-card-text>
+      </v-card>
     </v-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick, onMounted } from 'vue'
-import { promptApi, type PromptResp, type AddPromptReq } from '@/api'
-import { useToastStore } from '@/stores/toast'
+import { useDialogFocus } from '@/composables/useDialogFocus'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { promptApi, type PromptResp, type PromptPreviewResp } from '@/api'
+import { areaTime } from '@/api/chat-area'
+import PersonaTable from '@/components/prompt/PersonaTable.vue'
 
-const toastStore = useToastStore()
-const loading = ref(true)
+const route = useRoute()
+const router = useRouter()
+const tab = computed(() => route.query.tab === 'other' ? 'other' : 'persona')
+const personaLayer = computed(() => route.query.persona === 'learned_style' || route.query.persona === 'autobiographical' ? route.query.persona : 'core')
+const typeFilter = ref('')
+const typeOptions = [{ title: '全部', value: '' }, { title: 'System', value: 'system' }, { title: 'Custom', value: 'custom' }]
 const items = ref<PromptResp[]>([])
-const detailDialog = ref(false)
-const dialogMode = ref<'view' | 'edit' | 'add'>('view')
-const deleteDialog = ref(false)
-const editing = ref<string | null>(null)
-const saving = ref(false)
-const deleting = ref(false)
-const deleteTarget = ref<PromptResp | null>(null)
-const editorRef = ref<HTMLTextAreaElement | null>(null)
-const lineNumbersRef = ref<HTMLDivElement | null>(null)
-
-const typeOptions = [
-  { label: 'Personality', value: 'personality' },
-  { label: 'Custom', value: 'custom' },
-]
-
+const filtered = computed(() => items.value.filter(item => tab.value === 'persona'
+  ? item.type === 'personality'
+  : (item.type === 'custom' || item.type === 'system') && (!typeFilter.value || item.type === typeFilter.value)))
 const headers = [
-  { title: '名称', key: 'name' },
-  { title: '类型', key: 'type' },
-  { title: '内容预览', key: 'content' },
-  { title: 'Active', key: 'is_active', align: 'center' as const },
-  { title: '操作', key: 'actions', align: 'center' as const, sortable: false },
+  { title: '名称', key: 'name' }, { title: '内容', key: 'content' }, { title: '类型', key: 'type' },
+  { title: '状态', key: 'is_active' }, { title: '来源', key: 'source' }, { title: '创建时间', key: 'created_at' },
+  { title: '更新时间', key: 'updated_at' }, { title: '操作', key: 'actions', sortable: false },
 ]
+const loading = ref(false)
+const error = ref('')
+const dialog = ref(false)
+const saving = ref(false)
+const busy = ref('')
+const dialogError = ref('')
+const deleteError = ref('')
+const deleting = ref<PromptResp>()
+const draft = ref<Partial<PromptResp> & { name: string; content: string; type: string; is_active: boolean }>({ name: '', content: '', type: 'personality', is_active: false })
+const previewLoading = ref(false)
+const previewOpen = ref(false)
+const preview = ref<PromptPreviewResp>()
 
-const defaultForm = (): AddPromptReq => ({ name: '', content: '', type: 'personality', is_active: false })
-const form = ref<AddPromptReq & { is_system?: boolean; created_at?: string }>(defaultForm() as any)
-
-const lineCount = computed(() => {
-  const c = form.value.content ?? ''
-  return c.split('\n').length
-})
-
-const renderedContent = computed(() => renderMarkdown(form.value.content ?? ''))
-
-function displayName(item: any): string {
-  if (item.name === '__system_locked__') return '系统提示词'
-  return item.name
+function switchTab(value: unknown) {
+  void router.push({ query: { ...route.query, tab: value === 'other' ? 'other' : undefined } })
+}
+function switchLayer(value: unknown) {
+  if (value !== 'core' && value !== 'learned_style' && value !== 'autobiographical') return
+  void router.push({ query: { ...route.query, persona: value === 'core' ? undefined : value } })
 }
 
-function typeLabel(t: string): string {
-  if (t === 'system') return 'System'
-  if (t === 'personality') return 'Personality'
-  if (t === 'custom') return 'Custom'
-  return t
-}
-
-function typeColor(t: string): string {
-  if (t === 'system') return 'primary'
-  if (t === 'personality') return 'warning'
-  return 'info'
-}
-
-function formatTime(t?: string): string {
-  if (!t) return '-'
-  try {
-    const d = new Date(t)
-    return d.toLocaleString('zh-CN', { hour12: false })
-  } catch { return t }
-}
-
-async function fetch() {
+async function load() {
   loading.value = true
-  try { items.value = (await promptApi.list()).data.data }
-  catch { toastStore.error('获取失败') }
+  error.value = ''
+  try { items.value = (await promptApi.list()).data.data ?? [] }
+  catch (failure) { error.value = failure instanceof Error ? failure.message : '加载失败' }
   finally { loading.value = false }
 }
 
-function openView(item: PromptResp) {
-  dialogMode.value = 'view'
-  form.value = { ...item } as any
-  detailDialog.value = true
+function openEditor(item?: PromptResp) {
+  dialogError.value = ''
+  draft.value = item ? { ...item } : { name: '', content: '', type: tab.value === 'persona' ? 'personality' : 'custom', is_active: false }
+  dialog.value = true
 }
 
-function openAdd() {
-  dialogMode.value = 'add'
-  editing.value = null
-  form.value = defaultForm() as any
-  detailDialog.value = true
-  nextTick(() => updateLineNumbers())
-}
-
-function openEdit(item: PromptResp) {
-  dialogMode.value = 'edit'
-  editing.value = item.id
-  form.value = { name: item.name, content: item.content, type: item.type, is_active: item.is_active } as any
-  detailDialog.value = true
-  nextTick(() => updateLineNumbers())
-}
-
-async function toggle(id: string, v: boolean) {
-  try { await promptApi.toggle(id, v); await fetch(); toastStore.success(v ? '已启用' : '已停用') }
-  catch { toastStore.error('操作失败') }
-}
-
-async function handleSave() {
-  if (!form.value.name?.trim()) { toastStore.error('请输入名称'); return }
-  if (!form.value.content?.trim()) { toastStore.error('请输入内容'); return }
+async function save() {
+  if (saving.value || draft.value.is_system) return
+  const payload = { name: draft.value.name.trim(), content: draft.value.content.trim(), type: draft.value.type === 'system' ? 'custom' : draft.value.type, is_active: draft.value.is_active }
+  if (!payload.name || !payload.content) { dialogError.value = '请输入名称和内容'; return }
   saving.value = true
+  dialogError.value = ''
   try {
-    if (editing.value) await promptApi.update(editing.value, form.value)
-    else await promptApi.create(form.value)
-    toastStore.success(editing.value ? '已更新' : '已创建')
-    detailDialog.value = false
-    await fetch()
-  } catch (e: any) {
-    toastStore.error(e?.message || '保存失败')
-  } finally { saving.value = false }
+    if (draft.value.id) await promptApi.update(draft.value.id, payload)
+    else await promptApi.create(payload)
+    dialog.value = false
+    await load()
+  } catch (failure) { dialogError.value = failure instanceof Error ? failure.message : '保存失败' }
+  finally { saving.value = false }
+}
+async function toggle(item: PromptResp) {
+  if (item.is_system || busy.value) return
+  busy.value = item.id
+  try { await promptApi.toggle(item.id, !item.is_active); await load() }
+  catch (failure) { error.value = failure instanceof Error ? failure.message : '更新失败' }
+  finally { busy.value = '' }
+}
+watch(deleting, () => { deleteError.value = '' })
+async function remove() {
+  if (!deleting.value || deleting.value.is_system || saving.value) return
+  saving.value = true
+  try { await promptApi.delete(deleting.value.id); deleting.value = undefined; await load() }
+  catch (failure) { deleteError.value = failure instanceof Error ? failure.message : '删除失败' }
+  finally { saving.value = false }
+}
+async function openPreview() {
+  if (previewLoading.value) return
+  previewLoading.value = true
+  try { preview.value = (await promptApi.preview()).data.data; previewOpen.value = true }
+  catch (failure) { error.value = failure instanceof Error ? failure.message : '编译失败' }
+  finally { previewLoading.value = false }
 }
 
-function confirmDelete(item: PromptResp) { deleteTarget.value = item; deleteDialog.value = true }
-async function handleDelete() {
-  if (!deleteTarget.value) return
-  deleting.value = true
-  try {
-    await promptApi.delete(deleteTarget.value.id)
-    toastStore.success('已删除')
-    deleteDialog.value = false
-    await fetch()
-  } catch { toastStore.error('删除失败') }
-  finally { deleting.value = false }
-}
+onMounted(load)
 
-function onEditorScroll() {
-  if (editorRef.value && lineNumbersRef.value) {
-    lineNumbersRef.value.scrollTop = editorRef.value.scrollTop
-  }
-}
-
-function updateLineNumbers() {
-  // 触发 lineCount 重算（v-for 会响应）
-}
-
-// ---------- 轻量 Markdown 渲染器 ----------
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
-
-function renderMarkdown(src: string): string {
-  if (!src) return '<div class="md-empty">（空内容）</div>'
-  const lines = src.replace(/\r\n/g, '\n').split('\n')
-  const out: string[] = []
-  let i = 0
-  let inUl = false
-  let inOl = false
-  const closeLists = () => {
-    if (inUl) { out.push('</ul>'); inUl = false }
-    if (inOl) { out.push('</ol>'); inOl = false }
-  }
-  while (i < lines.length) {
-    const line = lines[i]
-    // 代码块
-    if (line.startsWith('```')) {
-      closeLists()
-      const lang = line.slice(3).trim()
-      const code: string[] = []
-      i++
-      while (i < lines.length && !lines[i].startsWith('```')) { code.push(lines[i]); i++ }
-      i++ // 跳过结束符
-      out.push(`<pre class="md-code"><code data-lang="${escapeHtml(lang)}">${escapeHtml(code.join('\n'))}</code></pre>`)
-      continue
-    }
-    // 标题
-    const hm = line.match(/^(#{1,6})\s+(.*)$/)
-    if (hm) {
-      closeLists()
-      const lvl = hm[1].length
-      out.push(`<h${lvl}>${renderInline(hm[2])}</h${lvl}>`)
-      i++
-      continue
-    }
-    // 无序列表
-    const ulm = line.match(/^[-*+]\s+(.*)$/)
-    if (ulm) {
-      if (!inUl) { closeLists(); out.push('<ul>'); inUl = true }
-      out.push(`<li>${renderInline(ulm[1])}</li>`)
-      i++
-      continue
-    }
-    // 有序列表
-    const olm = line.match(/^\d+\.\s+(.*)$/)
-    if (olm) {
-      if (!inOl) { closeLists(); out.push('<ol>'); inOl = true }
-      out.push(`<li>${renderInline(olm[1])}</li>`)
-      i++
-      continue
-    }
-    // 引用
-    if (line.startsWith('> ')) {
-      closeLists()
-      out.push(`<blockquote>${renderInline(line.slice(2))}</blockquote>`)
-      i++
-      continue
-    }
-    // 分隔线
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(line.trim())) {
-      closeLists()
-      out.push('<hr/>')
-      i++
-      continue
-    }
-    // 空行
-    if (line.trim() === '') { closeLists(); i++; continue }
-    // 普通段落
-    closeLists()
-    out.push(`<p>${renderInline(line)}</p>`)
-    i++
-  }
-  closeLists()
-  return out.join('\n')
-}
-
-function renderInline(s: string): string {
-  // 先 escape 再处理 inline
-  let r = escapeHtml(s)
-  // 行内代码（先处理，避免内部被其他规则破坏）
-  r = r.replace(/`([^`]+)`/g, '<code class="md-inline-code">$1</code>')
-  // 加粗
-  r = r.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-  // 斜体
-  r = r.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>')
-  // 链接
-  r = r.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')
-  return r
-}
-
-onMounted(fetch)
+useDialogFocus(dialog)
+useDialogFocus(previewOpen)
+useDialogFocus(() => Boolean(deleting.value))
 </script>
 
 <style scoped>
-.content-preview {
-  max-width: 360px;
+.prompt-table { border: 0; }
+.prompt-content-preview {
+  max-width: 280px;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
-
-.prompt-detail-card :deep(.left-panel) {
-  background: rgba(var(--v-theme-surface-variant), 0.05);
-  border-right: 1px solid rgba(var(--v-theme-on-surface), 0.08);
-  min-height: 480px;
-}
-
-.prompt-detail-card :deep(.right-panel) {
-  min-height: 480px;
-}
-
-/* Markdown 渲染 */
-.markdown-viewer {
-  font-size: 14px;
-  line-height: 1.7;
-  max-height: 540px;
-  overflow: auto;
-  padding: 12px;
-  background: rgba(var(--v-theme-surface), 0.6);
-  border-radius: 8px;
-  border: 1px solid rgba(var(--v-theme-on-surface), 0.08);
-}
-
-.markdown-viewer :deep(h1),
-.markdown-viewer :deep(h2),
-.markdown-viewer :deep(h3),
-.markdown-viewer :deep(h4),
-.markdown-viewer :deep(h5),
-.markdown-viewer :deep(h6) {
-  font-weight: 700;
-  margin: 12px 0 8px;
-  line-height: 1.3;
-}
-.markdown-viewer :deep(h1) { font-size: 1.5rem; }
-.markdown-viewer :deep(h2) { font-size: 1.3rem; }
-.markdown-viewer :deep(h3) { font-size: 1.15rem; }
-.markdown-viewer :deep(h4) { font-size: 1rem; }
-.markdown-viewer :deep(h5) { font-size: 0.95rem; }
-.markdown-viewer :deep(h6) { font-size: 0.9rem; color: rgba(var(--v-theme-on-surface), 0.6); }
-
-.markdown-viewer :deep(p) { margin: 6px 0; }
-.markdown-viewer :deep(ul),
-.markdown-viewer :deep(ol) { margin: 6px 0; padding-left: 24px; }
-.markdown-viewer :deep(li) { margin: 3px 0; }
-
-.markdown-viewer :deep(.md-code) {
-  background: rgba(var(--v-theme-on-surface), 0.05);
-  border: 1px solid rgba(var(--v-theme-on-surface), 0.08);
-  border-radius: 6px;
-  padding: 10px 12px;
-  overflow: auto;
-  font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', 'Monaco', monospace;
-  font-size: 12.5px;
-  line-height: 1.5;
-  margin: 8px 0;
-}
-
-.markdown-viewer :deep(.md-inline-code) {
-  background: rgba(var(--v-theme-on-surface), 0.08);
-  padding: 1px 5px;
-  border-radius: 3px;
-  font-family: 'JetBrains Mono', 'Consolas', monospace;
-  font-size: 0.9em;
-}
-
-.markdown-viewer :deep(blockquote) {
-  border-left: 3px solid rgba(var(--v-theme-primary), 0.5);
-  padding: 4px 12px;
-  margin: 8px 0;
-  color: rgba(var(--v-theme-on-surface), 0.7);
-}
-
-.markdown-viewer :deep(hr) {
-  border: none;
-  border-top: 1px solid rgba(var(--v-theme-on-surface), 0.12);
-  margin: 12px 0;
-}
-
-.markdown-viewer :deep(a) {
-  color: rgb(var(--v-theme-primary));
-  text-decoration: none;
-}
-.markdown-viewer :deep(a:hover) { text-decoration: underline; }
-
-.markdown-viewer :deep(.md-empty) {
-  color: rgba(var(--v-theme-on-surface), 0.4);
-  font-style: italic;
-}
-
-/* 类 VSCode 编辑器（随深浅色主题自动适配） */
-.code-editor-wrapper {
-  border: 1px solid rgba(var(--v-theme-on-surface), 0.12);
-  border-radius: 6px;
-  overflow: hidden;
-  background: rgb(var(--v-theme-code-bg));
-}
-
-.code-editor {
-  display: flex;
-  max-height: 480px;
-  min-height: 320px;
-}
-
-.line-numbers {
-  flex: 0 0 48px;
-  background: rgb(var(--v-theme-code-bg));
-  color: rgba(var(--v-theme-code-fg), 0.55);
-  font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', 'Monaco', monospace;
-  font-size: 13px;
-  line-height: 1.5;
-  text-align: right;
-  padding: 12px 8px 12px 0;
-  overflow-y: hidden;
-  user-select: none;
-  border-right: 1px solid rgba(var(--v-theme-code-fg), 0.18);
-}
-
-.line-num {
-  height: calc(13px * 1.5);
-}
-
-.code-textarea {
-  flex: 1;
-  background: rgb(var(--v-theme-code-bg));
-  color: rgb(var(--v-theme-code-fg));
-  border: none;
-  outline: none;
-  resize: none;
-  padding: 12px 16px;
-  font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', 'Monaco', monospace;
-  font-size: 13px;
-  line-height: 1.5;
-  white-space: pre;
-  overflow: auto;
-  tab-size: 2;
-}
-
-.code-textarea::placeholder {
-  color: rgba(var(--v-theme-code-fg), 0.45);
-}
-
-.code-textarea::-webkit-scrollbar,
-.markdown-viewer::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-.code-textarea::-webkit-scrollbar-thumb,
-.markdown-viewer::-webkit-scrollbar-thumb {
-  background: rgba(var(--v-theme-code-fg), 0.3);
-  border-radius: 4px;
-}
+.prompt-editor :deep(textarea) { font-family: 'Space Mono', monospace; font-size: 0.875rem; }
+.type-filter { max-width: 200px; }
 </style>

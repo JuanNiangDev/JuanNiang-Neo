@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	agentprompt "JuanNiang-Neo/internal/agent/prompt"
 	"JuanNiang-Neo/internal/agent/provider"
 	"JuanNiang-Neo/internal/core/models"
 )
@@ -244,20 +245,14 @@ func formatKnowledgeContext(items []models.KnowledgeItem) string {
 	if len(items) == 0 {
 		return ""
 	}
-	var sb strings.Builder
-	sb.WriteString("以下是相关知识库内容（供参考）：\n")
+	contents := make([]string, 0, len(items))
 	for _, it := range items {
 		if strings.TrimSpace(it.Content) == "" {
 			continue
 		}
-		sb.WriteString("- ")
-		sb.WriteString(strings.TrimSpace(it.Content))
-		sb.WriteString("\n")
+		contents = append(contents, strings.TrimSpace(it.Content))
 	}
-	if sb.Len() == 0 {
-		return ""
-	}
-	return sb.String()
+	return agentprompt.ReadOnlyEvidenceBlock("knowledge", "knowledge_base", contents)
 }
 
 // searchKnowledgeForTool 供 Agent 内置工具 search_knowledge 使用：按关键词主动查询知识库，

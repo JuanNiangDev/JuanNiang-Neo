@@ -5,11 +5,11 @@ import (
 	"sort"
 	"time"
 
+	"github.com/google/uuid"
+
 	caller "JuanNiang-Neo/infrastructure/rag/handler"
 	"JuanNiang-Neo/internal/core/models"
 	"JuanNiang-Neo/internal/core/ragtag"
-
-	"github.com/google/uuid"
 )
 
 // ---------- RAG 候选集（本地条目 ID → v5 派生 tag 映射） ----------
@@ -19,10 +19,6 @@ import (
 // "命中 tag → 本地条目 ID"反查映射（UUID v5 不可逆，必须查表）；
 // 同时防御性丢弃不在候选集的 tag（双删失败残留的脏向量）。
 // 候选集是内存态（丢失可重建）：知识侧随知识变更全量失效；记忆侧短 TTL 兜底。
-
-// memoryRagSetTTL 记忆候选集缓存有效期：记忆条目写入只在 Compact 时发生，
-// 5 分钟 TTL 足够，避免每次消息都全量 SELECT id。
-const memoryRagSetTTL = 5 * time.Minute
 
 // knowledgeRagTagSet 返回知识候选集（懒构建 + 缓存，知识变更时由
 // InvalidateKnowledgeLRU 同步失效；构建失败返回 false → 调用方降级）。
@@ -56,28 +52,6 @@ func (h *HagoCenter) invalidateKnowledgeRagSet() {
 }
 
 // memoryRagTagSet 返回记忆候选集（TTL 缓存；构建失败返回 false → 调用方降级）。
-func (h *HagoCenter) memoryRagTagSet(ctx context.Context) (map[uuid.UUID]string, bool) {
-	h.memoryRagSetMu.RLock()
-	cached, at := h.memoryRagSet, h.memoryRagSetAt
-	h.memoryRagSetMu.RUnlock()
-	if cached != nil && time.Since(at) < memoryRagSetTTL {
-		return cached, true
-	}
-	ids, err := h.DAO.LongTermMemItem.ListAllIDs(ctx)
-	if err != nil {
-		log.Warn("记忆 RAG 候选集构建失败，降级", "err", err)
-		return nil, false
-	}
-	set := make(map[uuid.UUID]string, len(ids))
-	for _, id := range ids {
-		set[ragtag.Memory(id)] = id
-	}
-	h.memoryRagSetMu.Lock()
-	h.memoryRagSet = set
-	h.memoryRagSetAt = time.Now()
-	h.memoryRagSetMu.Unlock()
-	return set, true
-}
 
 // ---------- 语义召回（RAG 首选） ----------
 
@@ -89,7 +63,6 @@ const ragSearchTimeout = 5 * time.Second
 // 外来集合挤占 top-k 而调大，按实际召回需求取值即可。
 const (
 	ragSearchKnowledgeK = 10 // 知识库：条目量级小，充分召回
-	ragSearchMemoryK    = 10 // 长期记忆：同上
 	ragSearchPhraseK    = 15 // 群管理黑白语录：命中后仍需过阈值，15 足够
 )
 
@@ -210,61 +183,3 @@ func topRAGHitScore(hits []caller.SearchHit, owner map[uuid.UUID]string) (float6
 
 // tryMemoryRAGRecall 长期记忆语义召回：命中按 RAG 分数排序返回内容。
 // 返回 (内容列表, 是否走了 RAG 路径)。降级链由调用方（memoryRecall）负责。
-func (h *HagoCenter) tryMemoryRAGRecall(ctx context.Context, query string) ([]string, bool) {
-	cli := h.RAGClient.Load()
-	if cli == nil {
-		return nil, false // RAG 未配置：调用方静默走 pg_trgm 降级
-	}
-	owned, ok := h.memoryRagTagSet(ctx)
-	if !ok || len(owned) == 0 {
-		log.Info("记忆检索: 方式=RAG不可用", "query", headText(query, 20), "reason", "候选集为空（无记忆条目）", "degrade", "pg_trgm")
-		return nil, false
-	}
-	// 1s 硬超时：记忆召回在 agent goroutine 内，不能被挂起的 RAG 服务拖住
-	cctx, cancel := context.WithTimeout(ctx, ragSearchTimeout)
-	defer cancel()
-	searchHits, err := cli.Search(cctx, ragtag.ScoopMemory, query, ragSearchMemoryK, nil)
-	if err != nil {
-		log.Warn("记忆检索: 方式=RAG失败", "query", headText(query, 20), "err", err, "degrade", "pg_trgm")
-		return nil, false
-	}
-	if len(searchHits) == 0 {
-		log.Info("记忆检索: 方式=RAG无命中", "query", headText(query, 20), "degrade", "pg_trgm")
-		return nil, false
-	}
-	hits := make([]ragHitWithTag, 0, len(searchHits))
-	for _, hit := range searchHits {
-		hits = append(hits, ragHitWithTag{tag: hit.Tag, score: hit.Score})
-	}
-	ids := filterRagHits(hits, owned)
-	if len(ids) == 0 {
-		log.Info("记忆检索: 方式=RAG无命中", "query", headText(query, 20), "reason", "命中 tag 未在候选集（脏向量/双删残留）", "degrade", "pg_trgm")
-		return nil, false
-	}
-	items, err := h.DAO.LongTermMemItem.GetByIDs(ctx, ids)
-	if err != nil {
-		log.Warn("记忆 RAG 命中反查失败，降级", "err", err)
-		return nil, false
-	}
-	byID := make(map[string]models.LongTermMemoryItem, len(items))
-	for _, it := range items {
-		byID[it.ID] = it
-	}
-	content := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if it, ok := byID[id]; ok {
-			content = append(content, it.Content)
-		}
-	}
-	if len(content) == 0 {
-		return nil, false
-	}
-	// 命中条目标记最近召回时间（GC 判定未使用记忆用；失败不影响主链路）
-	if err := h.DAO.LongTermMemItem.TouchMany(ctx, ids); err != nil {
-		log.Warn("记忆 RAG 召回时间记录失败", "err", err)
-	}
-	// 检索追踪日志：方式=RAG + 最高分 + 首条内容前 20 字
-	top, _ := topRAGHitScore(searchHits, owned)
-	log.Info("记忆检索: 方式=RAG", "query", headText(query, 20), "score", top, "hits", len(content), "top", headText(content[0], 20))
-	return content, true
-}

@@ -17,13 +17,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
+	caller "JuanNiang-Neo/infrastructure/rag/handler"
 	"JuanNiang-Neo/internal/adapter"
 	"JuanNiang-Neo/internal/agent/provider"
 	"JuanNiang-Neo/internal/agent/stats"
 	"JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/models"
-
-	caller "JuanNiang-Neo/infrastructure/rag/handler"
+	"JuanNiang-Neo/internal/groupactivity"
 )
 
 // 配置内存缓存 TTL：Web 面板保存后调用 Reload 立即失效，TTL 仅兜底。
@@ -32,13 +34,16 @@ const cfgCacheTTL = 30 * time.Second
 // Manager 群管理系统功能。
 type Manager struct {
 	dao       *dao.GroupMgrDAO
-	adp       *adapter.Adapter
+	adp       moderationAdapter
 	getRAG    func() *caller.Client // RAG 客户端（热更新，nil = 未配置 → 降级）
 	providers *provider.ProviderGroup
+	// memoryContext 注入当前群的只读 Memory V2 上下文；不得包含插件私有状态。
+	memoryContext func(ctx context.Context, groupID int64, query string) string
 
 	// stats 群消息/回复统计写入器（Loki+Promtail 通道；nil = 未启用）。
 	// 处罚/刷屏/复读回复的埋点出口，由 main 注入（SetStats）。
-	stats *stats.Writer
+	stats          *stats.Writer
+	actionRecorder func(context.Context, groupactivity.Action)
 
 	// 配置/词库/白名单/管理员 内存缓存（Reload 立即失效，TTL 兜底）
 	mu        sync.RWMutex
@@ -106,6 +111,18 @@ type nameEntry struct {
 	ttl  time.Duration
 }
 
+// moderationAdapter 只暴露群管理实际使用的 QQ 执行边界，便于验证部分成功。
+type moderationAdapter interface {
+	SendGroupMsg(int64, any) (int64, error)
+	SendPrivateMsg(int64, any) (int64, error)
+	DeleteMsg(int64) error
+	BanGroupMember(int64, int64, int) error
+	KickGroupMember(int64, int64, bool) error
+	GetGroupInfo(int64) (*adapter.GroupInfo, error)
+	GetGroupMemberInfoCached(int64, int64) (*adapter.GroupMemberInfo, error)
+	GetGroupMsgHistory(int64, int64, int) ([]adapter.MessageEvent, error)
+}
+
 // New 创建群管理 Manager（不启动 goroutine，Run 负责消费回调）。
 func New(d *dao.GroupMgrDAO, adp *adapter.Adapter, getRAG func() *caller.Client, pg *provider.ProviderGroup) *Manager {
 	m := &Manager{
@@ -131,6 +148,31 @@ func New(d *dao.GroupMgrDAO, adp *adapter.Adapter, getRAG func() *caller.Client,
 // SetStats 注入群消息/回复统计写入器（Loki+Promtail 通道；nil = 不埋点）。
 // 处罚/刷屏/复读回复发送时写入 direction=reply 事件，来源标记为 groupmgr。
 func (m *Manager) SetStats(w *stats.Writer) { m.stats = w }
+
+// SetActionRecorder 注入可信执行回执的持久化入口。
+func (m *Manager) SetActionRecorder(fn func(context.Context, groupactivity.Action)) {
+	m.actionRecorder = fn
+}
+
+func (m *Manager) recordAction(ctx context.Context, groupID, userID, messageID int64, duration int, kind, status, summary string, err error) {
+	if m.actionRecorder == nil {
+		return
+	}
+	row := groupactivity.Action{ID: uuid.NewString(), GroupID: groupID, UserID: userID, MessageID: messageID, Duration: duration, Kind: kind, Source: "groupmgr", Status: status, Summary: summary, CreatedAt: time.Now()}
+	row.ViolationID, _ = m.dao.ViolationID(ctx, groupID, userID)
+	if kind == "unmute" {
+		row.Source = "groupmgr_command"
+	}
+	if err != nil {
+		row.Error = err.Error()
+	}
+	m.actionRecorder(ctx, row)
+}
+
+// SetMemoryContextProvider 注入违禁 LLM 的当前群只读记忆上下文提供者。
+func (m *Manager) SetMemoryContextProvider(fn func(context.Context, int64, string) string) {
+	m.memoryContext = fn
+}
 
 // Init 初始化：建默认配置 + 载入内存缓存（词库仅从 go:embed txt 加载到内存，不入 DB）。
 func (m *Manager) Init(ctx context.Context) error {

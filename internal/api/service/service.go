@@ -1,20 +1,6 @@
 package service
 
 import (
-	ragcaller "JuanNiang-Neo/infrastructure/rag/handler"
-	"JuanNiang-Neo/internal/adapter"
-	"JuanNiang-Neo/internal/agent/mcp"
-	"JuanNiang-Neo/internal/agent/memory"
-	"JuanNiang-Neo/internal/agent/prompt"
-	"JuanNiang-Neo/internal/agent/provider"
-	"JuanNiang-Neo/internal/agent/skill"
-	"JuanNiang-Neo/internal/api/dto"
-	"JuanNiang-Neo/internal/api/middleware"
-	"JuanNiang-Neo/internal/core/dao"
-	"JuanNiang-Neo/internal/core/models"
-	"JuanNiang-Neo/internal/core/ragtag"
-	"JuanNiang-Neo/internal/logging"
-	"JuanNiang-Neo/internal/pluggin"
 	"archive/zip"
 	"context"
 	"crypto/rand"
@@ -30,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
@@ -37,6 +24,20 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
+
+	ragcaller "JuanNiang-Neo/infrastructure/rag/handler"
+	"JuanNiang-Neo/internal/adapter"
+	"JuanNiang-Neo/internal/agent/mcp"
+	"JuanNiang-Neo/internal/agent/prompt"
+	"JuanNiang-Neo/internal/agent/provider"
+	"JuanNiang-Neo/internal/agent/skill"
+	"JuanNiang-Neo/internal/api/dto"
+	"JuanNiang-Neo/internal/api/middleware"
+	"JuanNiang-Neo/internal/core/dao"
+	"JuanNiang-Neo/internal/core/models"
+	"JuanNiang-Neo/internal/core/ragtag"
+	"JuanNiang-Neo/internal/logging"
+	"JuanNiang-Neo/internal/pluggin"
 )
 
 var log = logging.NewModule("api")
@@ -882,6 +883,20 @@ func (s *Service) ListPrompts(ctx context.Context, c *app.RequestContext) {
 	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, dto.RawPromptList2Resp(list)))
 }
 
+// PreviewPrompt 返回当前静态系统指令的编译预览、版本、hash 与冲突警告。
+func (s *Service) PreviewPrompt(ctx context.Context, c *app.RequestContext) {
+	if s.PromptMgr == nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: "PromptManager 未初始化"}))
+		return
+	}
+	preview, err := s.PromptMgr.Preview(ctx)
+	if err != nil {
+		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
+		return
+	}
+	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, preview))
+}
+
 func (s *Service) AddPrompt(ctx context.Context, c *app.RequestContext) {
 	var data dto.AddPromptReq
 	if err := c.BindJSON(&data); err != nil {
@@ -889,8 +904,13 @@ func (s *Service) AddPrompt(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 
+	if strings.TrimSpace(data.Name) == "" || strings.TrimSpace(data.Content) == "" || utf8.RuneCountInString(data.Content) > 65536 {
+		areaBadRequest(c, "提示词名称和内容不能为空，内容最多 65536 字")
+		return
+	}
+
 	// 禁止用户创建 system 类型（system 类型仅由系统锁定提示词使用）
-	if data.Type == models.PromptTypeSystem {
+	if data.Type != models.PromptTypePersonality && data.Type != models.PromptTypeCustom {
 		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.PromptIsSystem, dto.ErrorDetail{ErrorDetail: "system 类型由系统保留，请使用 personality 或 custom"}))
 		return
 	}
@@ -917,27 +937,36 @@ func (s *Service) UpdatePrompt(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 
+	if strings.TrimSpace(data.Name) == "" || strings.TrimSpace(data.Content) == "" || utf8.RuneCountInString(data.Content) > 65536 {
+		areaBadRequest(c, "提示词名称和内容不能为空，内容最多 65536 字")
+		return
+	}
+
 	// 系统锁定提示词禁止修改
 	id := c.Param("id")
 	existing, err := s.DAO.Prompt.GetByID(ctx, id)
+	if err != nil {
+		areaResponse(c, nil, err)
+		return
+	}
 	if err == nil && existing != nil && existing.IsSystem {
 		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.PromptIsSystem, dto.ErrorDetail{ErrorDetail: "系统锁定提示词不允许修改"}))
 		return
 	}
 
 	// 禁止用户将类型改为 system
-	if data.Type == models.PromptTypeSystem {
+	// 已存在的非锁定 System 允许原样编辑，但保存时归一为可管理的 Custom。
+	if existing.Type == models.PromptTypeSystem && data.Type == models.PromptTypeSystem {
+		data.Type = models.PromptTypeCustom
+	}
+	if data.Type != models.PromptTypePersonality && data.Type != models.PromptTypeCustom {
 		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.PromptIsSystem, dto.ErrorDetail{ErrorDetail: "system 类型由系统保留，请使用 personality 或 custom"}))
 		return
 	}
 
-	p := models.Prompt{
-		ID:       id,
-		Name:     data.Name,
-		Content:  data.Content,
-		Type:     data.Type,
-		IsActive: data.IsActive,
-	}
+	p := *existing
+	p.Name, p.Content, p.Type, p.IsActive = data.Name, data.Content, data.Type, data.IsActive
+
 	if err := s.DAO.Prompt.Update(ctx, &p); err != nil {
 		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
 		return
@@ -1897,86 +1926,6 @@ func (s *Service) GetDailyTokenUsage(ctx context.Context, c *app.RequestContext)
 // Memory
 // ====================================================================
 
-func (s *Service) GetShortTermMemoryConfig(ctx context.Context, c *app.RequestContext) {
-	m, err := s.DAO.ShortTermMemory.GetOrCreate(ctx, c.Param("chatAreaID"))
-	if err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, dto.RawShortTermMemory2Resp(m)))
-}
-
-func (s *Service) UpdateShortTermMemoryConfig(ctx context.Context, c *app.RequestContext) {
-	chatAreaID := c.Param("chatAreaID")
-	m, err := s.DAO.ShortTermMemory.GetOrCreate(ctx, chatAreaID)
-	if err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-	var data dto.UpdateShortTermMemoryReq
-	if err := c.BindJSON(&data); err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.BindJSONErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-	m.WindowSize = data.WindowSize
-	m.AutoCompact = data.AutoCompact
-	if err := s.DAO.ShortTermMemory.Update(ctx, m); err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-
-	// 运行时同步
-	if s.MemoryGroup != nil {
-		s.MemoryGroup.UpdateShortTermConfig(chatAreaID, memory.ShortTermMemoryConfig{
-			WindowSize:  int64(data.WindowSize),
-			AutoCompact: data.AutoCompact,
-		})
-	}
-
-	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, dto.RawShortTermMemory2Resp(m)))
-}
-
-func (s *Service) GetLongTermMemoryConfig(ctx context.Context, c *app.RequestContext) {
-	m, err := s.DAO.LongTermMemory.GetOrCreate(ctx, c.Param("chatAreaID"))
-	if err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, dto.RawLongTermMemory2Resp(m)))
-}
-
-func (s *Service) UpdateLongTermMemoryConfig(ctx context.Context, c *app.RequestContext) {
-	chatAreaID := c.Param("chatAreaID")
-	m, err := s.DAO.LongTermMemory.GetOrCreate(ctx, chatAreaID)
-	if err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-	var data dto.UpdateLongTermMemoryReq
-	if err := c.BindJSON(&data); err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.BindJSONErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-	m.HotAreaSize = data.HotAreaSize
-	m.HotMemoryTTL = data.HotMemoryTTL
-	if data.GCIntervalDays > 0 {
-		m.GCIntervalDays = data.GCIntervalDays
-	}
-	if err := s.DAO.LongTermMemory.Update(ctx, m); err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-
-	// 运行时同步
-	if s.MemoryGroup != nil {
-		s.MemoryGroup.UpdateLongTermConfig(memory.LongTermMemoryConfig{
-			HotAreaSize: data.HotAreaSize,
-		})
-	}
-
-	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, dto.RawLongTermMemory2Resp(m)))
-}
-
 // ---------- T2I ----------
 
 func (s *Service) GetT2IConfig(ctx context.Context, c *app.RequestContext) {
@@ -2896,124 +2845,6 @@ func (s *Service) SyncKnowledgeVectorStream(ctx context.Context, c *app.RequestC
 		}
 	}
 	log.Info("知识库向量同步完成", "total", len(items), "synced", synced, "failed", failed)
-	push("done", map[string]int{"ready": 1, "total": len(items), "synced": synced, "failed": failed})
-}
-
-// SyncMemoryRAG 手动全量同步长期记忆到 RAG 向量库（Memory 页按钮触发）：
-// 全部 LongTermMemItem 按 50 条一批 BatchUpsert（幂等），补齐 Compact 双写之前
-// 的历史记忆。RAG 未启用返回明确提示（不静默）。
-func (s *Service) SyncMemoryRAG(ctx context.Context, c *app.RequestContext) {
-	if s.RAGClient == nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, map[string]any{
-			"ready": false, "synced": 0, "failed": 0, "total": 0,
-			"message": "RAG 未启用，无法同步记忆向量",
-		}))
-		return
-	}
-	ids, err := s.DAO.LongTermMemItem.ListAllIDs(ctx)
-	if err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-	items, err := s.DAO.LongTermMemItem.GetByIDs(ctx, ids)
-	if err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-
-	const batchSize = 50
-	synced, failed := 0, 0
-	for i := 0; i < len(items); i += batchSize {
-		end := i + batchSize
-		if end > len(items) {
-			end = len(items)
-		}
-		batch := make([]ragcaller.BatchItem, 0, end-i)
-		for _, it := range items[i:end] {
-			batch = append(batch, ragcaller.BatchItem{Tag: ragtag.Memory(it.ID), Text: it.Content})
-		}
-		resp, err := s.RAGClient.BatchUpsert(ctx, ragtag.ScoopMemory, batch)
-		if err != nil {
-			log.Warn("记忆向量同步批次失败", "batch", i/batchSize+1, "err", err)
-			failed += len(batch)
-			continue
-		}
-		for _, r := range resp.Results {
-			if r.Error != nil {
-				failed++
-			} else {
-				synced++
-			}
-		}
-	}
-	log.Info("长期记忆向量同步完成", "total", len(items), "synced", synced, "failed", failed)
-	c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, map[string]any{
-		"ready": true, "synced": synced, "failed": failed, "total": len(items),
-	}))
-}
-
-// SyncMemoryRAGStream 全量同步长期记忆向量（SSE 流式）：每批推送进度，
-// 记忆量大时避免单次 HTTP 请求超时。GET /memory/sync-rag/stream
-func (s *Service) SyncMemoryRAGStream(ctx context.Context, c *app.RequestContext) {
-	if s.RAGClient == nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.OK, map[string]any{
-			"ready": false, "message": "RAG 未启用，无法同步记忆向量",
-		}))
-		return
-	}
-	ids, err := s.DAO.LongTermMemItem.ListAllIDs(ctx)
-	if err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-	items, err := s.DAO.LongTermMemItem.GetByIDs(ctx, ids)
-	if err != nil {
-		c.JSON(consts.StatusOK, dto.GenFinalResponse(dto.ServerInternalErr, dto.ErrorDetail{ErrorDetail: err.Error()}))
-		return
-	}
-	w := sse.NewWriter(c)
-	defer func() { _ = w.Close() }()
-	push := func(event string, data any) bool {
-		b, err := json.Marshal(data)
-		if err != nil {
-			log.Warn("SSE 序列化失败", "event", event, "err", err)
-			return false
-		}
-		return w.WriteEvent("", event, b) == nil
-	}
-
-	push("start", map[string]string{"status": "syncing"})
-
-	const batchSize = 50
-	synced, failed := 0, 0
-	for i := 0; i < len(items); i += batchSize {
-		end := i + batchSize
-		if end > len(items) {
-			end = len(items)
-		}
-		batch := make([]ragcaller.BatchItem, 0, end-i)
-		for _, it := range items[i:end] {
-			batch = append(batch, ragcaller.BatchItem{Tag: ragtag.Memory(it.ID), Text: it.Content})
-		}
-		resp, err := s.RAGClient.BatchUpsert(ctx, ragtag.ScoopMemory, batch)
-		if err != nil {
-			log.Warn("记忆向量同步批次失败", "batch", i/batchSize+1, "err", err)
-			failed += len(batch)
-		} else {
-			for _, r := range resp.Results {
-				if r.Error != nil {
-					failed++
-				} else {
-					synced++
-				}
-			}
-		}
-		// 每批推送进度；客户端断开即中止
-		if !push("progress", map[string]int{"done": synced, "failed": failed}) || ctx.Err() != nil {
-			return
-		}
-	}
-	log.Info("长期记忆向量同步完成", "total", len(items), "synced", synced, "failed", failed)
 	push("done", map[string]int{"ready": 1, "total": len(items), "synced": synced, "failed": failed})
 }
 

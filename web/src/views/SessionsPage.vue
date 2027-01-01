@@ -1,8 +1,7 @@
 <template>
   <div>
     <div class="page-header">
-      <div class="page-title">Session 管理</div>
-      <div class="page-subtitle">查看与删除会话状态</div>
+      <h1 class="page-title">Session 管理</h1>
     </div>
     <v-data-table :headers="headers" :items="items" :loading="loading">
       <template #item.token_usage="{ item }">{{ formatNumber(item.token_usage) }}</template>

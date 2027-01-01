@@ -4,10 +4,10 @@ import (
 	"context"
 	"testing"
 
-	"JuanNiang-Neo/internal/core/models"
-
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+
+	"JuanNiang-Neo/internal/core/models"
 )
 
 func testDB(t *testing.T) *gorm.DB {
@@ -25,9 +25,6 @@ func testDB(t *testing.T) *gorm.DB {
 		&models.Prompt{},
 		&models.ChatArea{},
 		&models.Session{},
-		&models.ShortTermMemory{},
-		&models.LongTermMemory{},
-		&models.LongTermMemoryItem{},
 		&models.BackgroundTask{},
 		&models.ChatRecord{},
 		&models.Plugin{},
@@ -129,6 +126,42 @@ func TestChatAreaDAO_GetOrCreate(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("expected 1 chat area, got %d", count)
+	}
+}
+
+func TestChatRecordDAO_CreateIfSourceAbsent(t *testing.T) {
+	db := testDB(t)
+	dao := NewChatRecordDAO(db)
+	ctx := context.Background()
+	record := &models.ChatRecord{
+		ChatAreaID: "area-1",
+		UserID:     42,
+		Role:       "user",
+		Content:    "触发插件",
+		Source:     models.ChatSourceUser,
+		SourceRef:  "message-100",
+	}
+
+	created, err := dao.CreateIfSourceAbsent(ctx, record)
+	if err != nil || !created {
+		t.Fatalf("first create = %v, %v; want true, nil", created, err)
+	}
+	duplicate := *record
+	duplicate.ID = 0
+	created, err = dao.CreateIfSourceAbsent(ctx, &duplicate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created {
+		t.Fatal("duplicate source_ref should not create a second record")
+	}
+
+	var count int64
+	if err := db.Model(&models.ChatRecord{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("chat record count = %d, want 1", count)
 	}
 }
 

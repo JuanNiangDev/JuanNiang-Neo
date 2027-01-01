@@ -5,6 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+
 	"JuanNiang-Neo/internal/adapter"
 	"JuanNiang-Neo/internal/agent/prompt"
 	"JuanNiang-Neo/internal/agent/session"
@@ -13,9 +16,6 @@ import (
 	"JuanNiang-Neo/internal/core/acl"
 	"JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/models"
-
-	"gorm.io/driver/sqlite"
-	"gorm.io/gorm"
 )
 
 // newDedupTestHago 构造最小 HagoCenter：真实 DAO（sqlite 内存库）+ 空技能引擎。
@@ -34,7 +34,7 @@ func newDedupTestHago(t *testing.T) (*HagoCenter, *gorm.DB) {
 	h := NewHagoCenter()
 	h.DAO = bundle
 	h.ACL = acl.NewACL(bundle.ACL)
-	h.Session = session.NewSessionManager(bundle.Session, bundle.ChatRecord, bundle.TokenUsageDaily, nil)
+	h.Session = session.NewSessionManager(bundle.Session, bundle.ChatRecord, bundle.TokenUsageDaily)
 	h.Prompt = prompt.NewPromptManager(bundle.Prompt)
 	h.Skills = skill.NewSkillEngine()
 	return h, db

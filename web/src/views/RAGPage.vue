@@ -1,6 +1,6 @@
 <template>
   <div>
-    <div class="page-header"><div class="page-title">RAG 向量检索</div><div class="page-subtitle">RAG-Service 配置与健康管理（记忆/知识语义检索）</div></div>
+    <div class="page-header"><h1 class="page-title">RAG 向量检索</h1></div>
 
     <v-row>
       <v-col cols="12" md="6">

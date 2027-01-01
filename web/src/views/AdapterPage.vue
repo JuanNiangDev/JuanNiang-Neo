@@ -1,14 +1,13 @@
 <template>
   <div>
     <div class="page-header">
-      <div class="page-title">Adapter 管理</div>
-      <div class="page-subtitle">OneBot11 适配器状态与配置</div>
+      <h1 class="page-title">Adapter 管理</h1>
     </div>
 
     <v-row>
       <!-- Status Card -->
       <v-col cols="12" md="6">
-        <v-card rounded="lg" elevation="1" class="mb-4">
+        <v-card rounded="lg" elevation="1" class="mb-4 mb-md-0 h-md-100">
           <v-card-item><template #title><span class="text-h6 font-weight-bold">运行状态</span></template></v-card-item>
           <v-card-text>
             <v-list density="compact" lines="two">
@@ -48,7 +47,7 @@
 
       <!-- Config Card -->
       <v-col cols="12" md="6">
-        <v-card rounded="lg" elevation="1">
+        <v-card rounded="lg" elevation="1" class="h-md-100">
           <v-card-item><template #title><span class="text-h6 font-weight-bold">配置</span></template></v-card-item>
           <v-card-text>
             <v-form>

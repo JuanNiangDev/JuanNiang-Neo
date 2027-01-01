@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/cloudwego/hertz/pkg/app/server"
 
 	"JuanNiang-Neo/infrastructure/postgres"
 	"JuanNiang-Neo/infrastructure/rag"
@@ -30,22 +33,24 @@ import (
 	"JuanNiang-Neo/internal/agent/groupmgr"
 	"JuanNiang-Neo/internal/agent/joinreview"
 	"JuanNiang-Neo/internal/agent/prompt"
+	"JuanNiang-Neo/internal/agent/provider"
 	"JuanNiang-Neo/internal/agent/scheduledmsg"
 	"JuanNiang-Neo/internal/agent/stats"
 	"JuanNiang-Neo/internal/api/engine"
 	"JuanNiang-Neo/internal/api/middleware"
 	"JuanNiang-Neo/internal/api/service"
+	"JuanNiang-Neo/internal/chatarea"
 	"JuanNiang-Neo/internal/core"
 	"JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/imgstore"
 	"JuanNiang-Neo/internal/core/models"
+	"JuanNiang-Neo/internal/groupactivity"
 	"JuanNiang-Neo/internal/logging"
+	"JuanNiang-Neo/internal/memory/migration"
 	"JuanNiang-Neo/internal/metrics"
 	"JuanNiang-Neo/internal/otelx"
 	"JuanNiang-Neo/internal/pluggin"
 	"JuanNiang-Neo/internal/web"
-
-	"github.com/cloudwego/hertz/pkg/app/server"
 )
 
 var log = logging.NewModule("main")
@@ -58,7 +63,13 @@ func main() {
 	debug := flag.Bool("debug", false, "启用 debug 模式：pprof + 详细日志")
 	pprofAddr := flag.String("pprof-addr", ":6060", "pprof HTTP 监听地址（仅 debug 模式有效）")
 	devConfigPath := flag.String("dev-config", "dev.yaml", "开发配置文件路径（不存在则静默跳过）")
+	migrateMemory := flag.Bool("migrate-memory-v2", false, "将旧记忆配置、历史记忆与核心人格迁移到 V2 后退出")
+	dryRun := flag.Bool("dry-run", false, "仅预览 --migrate-memory-v2 转换结果")
 	flag.Parse()
+	if *dryRun && !*migrateMemory {
+		fmt.Fprintln(os.Stderr, "--dry-run 需要与 --migrate-memory-v2 一起使用")
+		os.Exit(2)
+	}
 
 	// ---------- 加载 dev.yaml ----------
 	devCfg := loadDevConfig(*devConfigPath)
@@ -137,6 +148,22 @@ func main() {
 	if err != nil {
 		log.Error("Postgres 连接失败", "err", err)
 		os.Exit(1)
+	}
+	if *migrateMemory {
+		report, migrateErr := migration.Run(ctx, db, *dryRun)
+		encoder := json.NewEncoder(os.Stdout)
+		encoder.SetIndent("", "  ")
+		if err := encoder.Encode(report); err != nil {
+			log.Error("输出迁移报告失败", "err", err)
+		}
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+		if migrateErr != nil {
+			log.Error("记忆迁移失败", "err", migrateErr)
+			os.Exit(1)
+		}
+		return
 	}
 	log.Info("Postgres 已连接")
 
@@ -246,7 +273,18 @@ func main() {
 		log.Info("群消息/回复统计已启用（Loki+Promtail）", "path", env("STATS_PATH", devCfg.Stats.Path))
 	}
 
+	areaRuntime, err := chatarea.CreateRuntime(ctx, chatarea.WithDB(db), chatarea.WithAdapter(adapterProv))
+	if err != nil {
+		log.Error("ChatArea 初始化失败", "err", err)
+		os.Exit(1)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		chatarea.ReportFailure("shutdown", areaRuntime.Release(closeCtx))
+	}()
 	hago := agent.NewHagoCenter()
+	hago.ChatAreas = areaRuntime.Service
 	if err := hago.Init(ctx, agent.Config{
 		Adapter:        adapterProv,
 		WebhookAdapter: webhookAdapter,
@@ -282,6 +320,8 @@ func main() {
 		hago,
 		hago,
 	)
+	pluginEngine.SetMemorySink(hago)
+	pluginEngine.SetAuditSink(hago)
 	if err := pluginEngine.LoadAll(); err != nil {
 		log.Error("插件加载失败", "err", err)
 	}
@@ -302,8 +342,16 @@ func main() {
 		adapterProv,
 		func() *ragcaller.Client { return hago.RAGClient.Load() },
 		hago.Providers)
+	gm.SetMemoryContextProvider(func(ctx context.Context, groupID int64, query string) string {
+		area, err := coreInst.DAO.ChatArea.GetOrCreate(ctx, models.AreaTypeGroup, groupID)
+		if err != nil {
+			return ""
+		}
+		return hago.ModerationMemoryContext(ctx, area.ID, query)
+	})
 	// 群管理处罚/刷屏/复读回复也写统计事件（source=groupmgr；未启用统计时为 nil 跳过）
 	gm.SetStats(statsWriter)
+	gm.SetActionRecorder(hago.RecordGroupAction)
 	if err := gm.Init(ctx); err != nil {
 		log.Error("群管理初始化失败", "err", err)
 	} else {
@@ -317,6 +365,43 @@ func main() {
 		log.Error("加群审核初始化失败", "err", err)
 	}
 	hago.JoinReview = jr
+	activityRuntime, activityErr := groupactivity.CreateRuntime(ctx,
+		groupactivity.WithDB(db),
+		groupactivity.WithAutoStart(false),
+		groupactivity.WithDependencies(groupactivity.Dependencies{
+			Groups: func(callCtx context.Context) ([]groupactivity.Group, string, error) {
+				status := adapterProv.Status()
+				if !status.Running || status.ConnCount == 0 || status.SelfID == 0 {
+					return nil, "", fmt.Errorf("adapter is offline")
+				}
+				listed, err := adapterProv.GetGroupListContext(callCtx)
+				if err != nil {
+					return nil, "", err
+				}
+				groups := make([]groupactivity.Group, 0, len(listed))
+				for _, item := range listed {
+					area, err := coreInst.DAO.ChatArea.GetOrCreate(callCtx, models.AreaTypeGroup, item.GroupID)
+					if err != nil {
+						return nil, "", err
+					}
+					groups = append(groups, groupactivity.Group{ID: item.GroupID, Name: item.GroupName, AreaID: area.ID})
+				}
+				return groups, fmt.Sprintf("%d:%d", status.SelfID, status.ConnectionEpoch), nil
+			},
+			Ready: func() bool {
+				return hago.EinoAgent != nil && hago.Providers.SelectModel(provider.ModelTypeText) != nil && adapterProv.Status().ConnCount > 0
+			},
+			Busy:          hago.IsChatAreaBusy,
+			Run:           hago.RunGroupActivity,
+			ProjectAction: hago.ProjectGroupAction,
+		}),
+	)
+	if activityErr != nil {
+		log.Error("活跃群聊模块初始化失败", "err", activityErr)
+	} else {
+		hago.GroupActivity = activityRuntime.Service
+		activityRuntime.Service.Start()
+	}
 	// 系统命令：后注册覆盖插件同名命令（命令树覆盖语义），旧插件停用前不冲突
 	pluginEngine.RegisterBuiltinCommand([]string{"groupstats"}, pluggin.CommandOpts{
 		Description: "查看群管理统计数据（管理员）",
@@ -334,11 +419,13 @@ func main() {
 	svc := service.New(coreInst.DAO, adapterProv, webhookAdapter, pluginEngine)
 	svc.GroupMgr = gm
 	svc.JoinReview = jr
+	svc.GroupActivity = hago.GroupActivity
 	// 插件商店客户端（拉取元数据 / 安装 / 镜像源管理），数据目录持久化配置。
 	svc.StoreClient = pluggin.NewStoreClient("data")
 	svc.ProviderGroup = hago.Providers
 	svc.MCPGroup = hago.MCP
-	svc.MemoryGroup = hago.Memory
+	svc.MemoryV2 = hago.MemoryV2
+	svc.ChatAreas = areaRuntime.Service
 	svc.SessionMgr = hago.Session
 	svc.ToolRegistry = hago.Tools
 	svc.SkillEngine = hago.Skills
@@ -352,7 +439,6 @@ func main() {
 	svc.OnUpdateSandbox = func(client *sandboxcaller.Client) { hago.SandboxClient = client }
 	svc.OnUpdateRAG = func(client *ragcaller.Client) {
 		hago.RAGClient.Store(client)
-		hago.Memory.SetRAGClient(client) // 同步记忆双写客户端
 	}
 	svc.OnRebuildAgent = func() { hago.RebuildEinoAgent(ctx) }
 	svc.OnUpdateToolAdminOnly = func() error { return hago.RefreshToolAdminOnly(ctx) }
@@ -391,11 +477,14 @@ func main() {
 			if ids, err := coreInst.DAO.Knowledge.ListAllIDs(ictx); err == nil {
 				m["knowledge_items"] = float64(len(ids))
 			}
-			if ids, err := coreInst.DAO.LongTermMemItem.ListAllIDs(ictx); err == nil {
-				m["memory_items"] = float64(len(ids))
+			if n, err := hago.MemoryV2.Service.CountMemory(ictx); err == nil {
+				m["memory_items"] = float64(n)
 			}
 			if n, err := coreInst.DAO.ChatArea.Count(ictx); err == nil {
 				m["chat_areas"] = float64(n)
+			}
+			if n, err := areaRuntime.Service.CountUnfinished(ictx, time.Now().Add(-15*time.Minute)); err == nil {
+				m["chatarea_unfinished_interactions"] = float64(n)
 			}
 			if list, err := coreInst.DAO.Session.List(ictx); err == nil {
 				m["sessions"] = float64(len(list))
@@ -772,9 +861,6 @@ func loadRAGFromDB(ctx context.Context, svc *service.Service, daos *dao.Bundle, 
 	}
 	svc.RAGClient = client
 	hago.RAGClient.Store(client)
-	// 同步记忆双写客户端：启动路径不走 OnUpdateRAG 回调，必须在此注入
-	// （否则 Compact 双写记忆向量在启动加载 RAG 配置后永久失效）。
-	hago.Memory.SetRAGClient(client)
 	log.Info("RAG 客户端已就绪", "base_url", cfg.BaseURL)
 }
 

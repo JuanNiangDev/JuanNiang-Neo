@@ -48,7 +48,6 @@ info:
     | 40021 | Plugin 不存在 |
     | 40022 | 插件加载失败 |
     | 40023 | ChatArea 不存在 |
-    | 40024 | Memory 配置不存在 |
     | 40025 | adapter 配置不存在 |
     | 40026 | T2I 配置不存在 |
     | 40027 | Sandbox 配置不存在 |
@@ -79,8 +78,8 @@ tags:
     description: LLM Provider
   - name: MCP
     description: MCP 服务器
-  - name: Memory
-    description: 记忆配置
+  - name: Memory V2
+    description: Agent Memory V2 条目、策略、人格、插件记忆、遗忘与索引 outbox
   - name: Prompt
     description: Prompt 模板
   - name: Session
@@ -109,6 +108,8 @@ tags:
     description: 日志
   - name: Health
     description: 健康检查
+  - name: GroupActivity
+    description: 群聊主动活跃与管理回执
   - name: AgentLoop
     description: Agent 活跃循环监控
   - name: CronJob
@@ -470,60 +471,44 @@ paths:
   # ============================================================
   # Memory
   # ============================================================
-  /memory/{chatAreaID}/short-term:
+  /memory-v2/items:
     get:
-      tags: [Memory]
-      summary: 获取短期记忆配置
-      description: 获取指定 ChatArea 的短期记忆配置，不存在则自动创建（默认 `window_size=20, auto_compact=false`）。
+      tags: [Memory V2]
+      summary: 查询 Memory V2 条目
+      description: 插件 PPID 和执行 ID 同时匹配条目与完整证据链，包括旧版本和多来源条目。
       parameters:
-        - $ref: '#/components/parameters/PathChatAreaID'
+        - {name: chat_area_id, in: query, schema: {type: string}}
+        - {name: ppid, in: query, schema: {type: string}}
+        - {name: execution_id, in: query, schema: {type: string}}
+        - {name: kind, in: query, description: 支持筛选通过反馈学习的 response_strategy, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, default: 100}}
+        - {name: offset, in: query, schema: {type: integer, default: 0}}
       responses:
         '200':
-          description: 成功
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: '#/components/schemas/FinalResponse'
-                  - type: object
-                    properties:
-                      data:
-                        $ref: '#/components/schemas/ShortTermMemoryResp'
-    put:
-      tags: [Memory]
-      summary: 更新短期记忆配置
-      description: 更新短期记忆配置，同步到运行时 MemoryGroup。
-      parameters:
-        - $ref: '#/components/parameters/PathChatAreaID'
+          description: "`{total, list}`，条目含 scope、kind、版本、置信度、插件/执行来源和有效期"
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+    post:
+      tags: [Memory V2]
+      summary: 管理员手工新增 ChatArea 记忆
+      description: kind=state 必须提供 expires_at，晚于当前时间且不超过未来 180 天。插件事实槽位按 ChatArea、成员、PPID 和 fact_key 隔离。
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/UpdateShortTermMemoryReq'
+            schema: {$ref: '#/components/schemas/MemoryV2Item'}
       responses:
         '200':
           description: 成功
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: '#/components/schemas/FinalResponse'
-                  - type: object
-                    properties:
-                      data:
-                        $ref: '#/components/schemas/ShortTermMemoryResp'
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
 
-  /memory/{chatAreaID}/long-term:
+  /memory-v2/status:
     get:
-      tags: [Memory]
-      summary: 获取长期记忆配置
-      description: 获取长期记忆配置，不存在则自动创建（默认 `hot_area_size=10, hot_memory_ttl=86400`）。
-      parameters:
-        - $ref: '#/components/parameters/PathChatAreaID'
+      tags: [Memory V2]
+      summary: 查询最近 CLI 迁移与形成、索引队列状态
       responses:
         '200':
-          description: 成功
+          description: 尚未执行 CLI 时不返回 last_run
           content:
             application/json:
               schema:
@@ -531,23 +516,148 @@ paths:
                   - $ref: '#/components/schemas/FinalResponse'
                   - type: object
                     properties:
-                      data:
-                        $ref: '#/components/schemas/LongTermMemoryResp'
-    put:
-      tags: [Memory]
-      summary: 更新长期记忆配置
-      description: 更新长期记忆配置，同步到运行时 MemoryGroup。
-      parameters:
-        - $ref: '#/components/parameters/PathChatAreaID'
+                      data: {$ref: '#/components/schemas/MemoryV2MigrationStatus'}
+
+  /memory-v2/items/{id}/sources:
+    get:
+      tags: [Memory V2]
+      summary: 查询记忆来源
+      parameters: [{$ref: '#/components/parameters/PathID'}]
+      responses:
+        '200':
+          description: ChatRecord、OneBot message、插件 execution、来源时间与内容哈希
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/items/{id}:
+    delete:
+      tags: [Memory V2]
+      summary: 禁用记忆并排队删除 RAG 索引
+      parameters: [{$ref: '#/components/parameters/PathID'}]
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/items/{id}/pin:
+    post:
+      tags: [Memory V2]
+      summary: Pin 或 unpin 一条社交记忆
+      description: Pin 会恢复 dormant 条目并停止强度衰减；unpin 后重新进入普通衰减周期。
+      parameters: [{$ref: '#/components/parameters/PathID'}]
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/UpdateLongTermMemoryReq'
+              type: object
+              required: [pinned]
+              properties: {pinned: {type: boolean}}
       responses:
         '200':
           description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/items/{id}/correct:
+    post:
+      tags: [Memory V2]
+      summary: 纠正用户相关记忆
+      description: 创建新版本并把旧版本标为 superseded，不原地改写历史。
+      parameters: [{$ref: '#/components/parameters/PathID'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties: {content: {type: string, maxLength: 500}}
+      responses:
+        '200':
+          description: 新版本
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/users/{userID}/items:
+    get:
+      tags: [Memory V2]
+      summary: 查看指定用户在当前 ChatArea 的成员记忆
+      parameters:
+        - {name: userID, in: path, required: true, schema: {type: integer, format: int64}}
+        - {name: chat_area_id, in: query, required: true, schema: {type: string, format: uuid}}
+        - {name: limit, in: query, schema: {type: integer, default: 100}}
+        - {name: offset, in: query, schema: {type: integer, default: 0}}
+      responses:
+        '200':
+          description: 仅返回该 ChatArea 内 subject_user_id 匹配的条目
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/evidence/chat-records/{id}/forget:
+    post:
+      tags: [Memory V2]
+      summary: 撤销 append-only 原文证据
+      description: 清空 ChatRecord 可识别正文但保留哈希 tombstone；级联撤销来源，无剩余来源的派生记忆会被禁用并删除 RAG 索引。
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: integer, format: int64}}
+        - {name: reason, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: 返回 revoked_sources 数量
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/policies/{chatAreaID}:
+    get:
+      tags: [Memory V2]
+      summary: 获取全局或 ChatArea Memory Policy
+      description: "`chatAreaID=_global` 读取全局默认；ChatArea 无覆盖时回退全局策略。"
+      parameters: [{$ref: '#/components/parameters/PathChatAreaID'}]
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+    put:
+      tags: [Memory V2]
+      summary: 保存全局或 ChatArea Memory Policy
+      parameters: [{$ref: '#/components/parameters/PathChatAreaID'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MemoryV2Policy'}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/persona:
+    get:
+      tags: [Memory V2]
+      summary: 列出核心人格、learned-style 与管理员维护的自传背景
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+    post:
+      tags: [Memory V2]
+      summary: 新增或更新人格条目
+      description: 仅管理员可操作；layer 仅限 learned_style 或 autobiographical；核心人格使用 personality Prompt，聊天内容不能直接生成这些条目。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MemoryV2PersonaItem'}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/persona/{id}:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [Memory V2]
+      summary: 查看表达风格或自传记忆
+      responses:
+        '200':
+          description: 脱离核心人格的 Memory 人格条目
           content:
             application/json:
               schema:
@@ -555,8 +665,171 @@ paths:
                   - $ref: '#/components/schemas/FinalResponse'
                   - type: object
                     properties:
-                      data:
-                        $ref: '#/components/schemas/LongTermMemoryResp'
+                      data: {$ref: '#/components/schemas/MemoryV2PersonaItem'}
+    put:
+      tags: [Memory V2]
+      summary: 修改表达风格或自传记忆
+      description: ID、层、来源与创建时间由服务端保留。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content, status, confidence]
+              properties:
+                content: {type: string, maxLength: 2000}
+                status: {type: string, enum: [candidate, active, disabled]}
+                confidence: {type: number, minimum: 0, maximum: 1}
+      responses:
+        '200':
+          description: 操作结果
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+    delete:
+      tags: [Memory V2]
+      summary: 软删除表达风格或自传记忆
+      responses:
+        '200':
+          description: 操作结果
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+  /memory-v2/persona/{id}/toggle:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    put:
+      tags: [Memory V2]
+      summary: 激活或停用表达风格或自传记忆
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [is_active]
+              properties:
+                is_active: {type: boolean}
+      responses:
+        '200':
+          description: 操作结果
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/plugin-policies/catalog:
+    get:
+      tags: [Memory V2]
+      summary: 查询已安装、停用及已卸载留存策略的插件目录
+      responses:
+        '200':
+          description: manifest、管理员覆盖与有效策略
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data: {type: array, items: {$ref: '#/components/schemas/PluginMemoryCatalogItem'}}
+
+  /memory-v2/plugin-items:
+    get:
+      tags: [Memory V2]
+      summary: 查询插件记忆
+      description: 与 items 查询相同，支持 ppid、execution_id、kind、status 和 ChatArea 过滤。
+      parameters:
+        - {name: chat_area_id, in: query, schema: {type: string}}
+        - {name: ppid, in: query, schema: {type: string}}
+        - {name: execution_id, in: query, schema: {type: string}}
+        - {name: kind, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/plugin-executions:
+    get:
+      tags: [Memory V2]
+      summary: 查询插件执行审计记录
+      parameters:
+        - {name: chat_area_id, in: query, schema: {type: string}}
+        - {name: ppid, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, default: 100}}
+        - {name: offset, in: query, schema: {type: integer, default: 0}}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/plugin-policies:
+    get:
+      tags: [Memory V2]
+      summary: 列出单插件记忆策略覆盖
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/plugin-policies/{ppid}:
+    put:
+      tags: [Memory V2]
+      summary: 保存单插件记忆策略覆盖
+      description: none 或 explicit 只能进一步收紧插件 manifest 和 ChatArea 策略。
+      parameters:
+        - name: ppid
+          in: path
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MemoryV2PluginPolicy'}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/chat-areas/{chatAreaID}/forget:
+    post:
+      tags: [Memory V2]
+      summary: 遗忘整个 ChatArea
+      description: 清除 Redis 工作窗口，禁用 Postgres 条目并通过 outbox 删除该 namespace 索引。
+      parameters: [{$ref: '#/components/parameters/PathChatAreaID'}]
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/chat-areas/{chatAreaID}/rebuild-namespace:
+    post:
+      tags: [Memory V2]
+      summary: 从 Postgres 重建 ChatArea RAG namespace
+      parameters: [{$ref: '#/components/parameters/PathChatAreaID'}]
+      responses:
+        '200':
+          description: 已排队
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/outbox:
+    get:
+      tags: [Memory V2]
+      summary: 查询索引 outbox
+      parameters:
+        - {name: status, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, default: 100}}
+      responses:
+        '200':
+          description: 成功
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
+
+  /memory-v2/outbox/{id}/retry:
+    post:
+      tags: [Memory V2]
+      summary: 立即重新排队一条非运行中的 outbox 任务
+      parameters: [{$ref: '#/components/parameters/PathID'}]
+      responses:
+        '200':
+          description: 已重新排队
+          content: {application/json: {schema: {$ref: '#/components/schemas/FinalResponse'}}}
 
   # ============================================================
   # Prompt
@@ -601,10 +874,29 @@ paths:
                       data:
                         $ref: '#/components/schemas/PromptResp'
 
+  /prompts/preview:
+    get:
+      tags: [Prompt]
+      summary: 编译预览当前静态系统指令
+      description: 返回不可变内核与已激活 System/Personality/Custom 的版本、SHA-256、近似 token、冲突警告和最终内容；不包含会话、技能、记忆与知识等动态上下文。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/PromptPreviewResp'
+
   /prompts/{id}:
     put:
       tags: [Prompt]
       summary: 更新 Prompt
+      description: 锁定内核不可编辑；历史非锁定 System 可以编辑，保存为 Custom。新建或从其他类型改为 System 仍被拒绝。
       parameters:
         - $ref: '#/components/parameters/PathID'
       requestBody:
@@ -992,6 +1284,7 @@ paths:
   # ============================================================
   /chat-records/{chatAreaID}:
     get:
+      deprecated: true
       tags: [ChatRecord]
       summary: 分页查询聊天记录
       description: 分页查询指定 ChatArea 的聊天记录，支持按 role 过滤。
@@ -1030,6 +1323,7 @@ paths:
 
   /chat-records/{chatAreaID}/token-usage:
     get:
+      deprecated: true
       tags: [ChatRecord]
       summary: 获取 ChatArea Token 用量
       description: 获取指定 ChatArea 的会话 Token 用量（实际返回 Session 信息）。
@@ -1070,6 +1364,261 @@ paths:
                         type: array
                         items:
                           $ref: '#/components/schemas/ChatAreaResp'
+
+  /chat-areas/{id}/session:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 读取区域 Session 快照
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaSessionSnapshot'
+
+  /chat-areas/{id}/session/refresh:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    post:
+      tags: [ChatArea]
+      summary: 向 OneBot11 刷新 Session 快照
+      description: 适配器不可用时保留上次成功快照，并返回失败状态与尝试时间。
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaSessionSnapshot'
+
+  /chat-areas/{id}/statistics:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 查询每日 Token、发言数与群成员榜
+      description: 日期按 Asia/Shanghai 计算。采集开始日前数值为 null，采集期内无活动日期为 0。
+      parameters:
+        - name: days
+          in: query
+          schema: { type: integer, enum: [7, 30, 90], default: 30 }
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaStatistics'
+
+  /chat-areas/{id}/word-cloud:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 查询区域词云
+      description: 最多返回 80 个词，每个词在选定范围内至少出现于 3 条不同消息。
+      parameters:
+        - name: days
+          in: query
+          schema: { type: integer, enum: [7, 30, 90], default: 30 }
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaWordCloud'
+
+  /chat-areas/{id}/interactions:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 查询 Agent 和插件交互
+      description: from 包含边界，through 排除边界。按开始时间倒序返回。
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: kind
+          in: query
+          schema: { type: string, enum: [agent, plugin] }
+        - name: status
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: through
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaInteractionList'
+
+  /chat-areas/{id}/interactions/{interactionID}:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 读取区域交互与关联证据
+      description: 仅返回由路径 ChatArea 授权的投影。媒体以类型摘要表示。
+      parameters:
+        - name: interactionID
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaInteractionDetail'
+
+  /chat-areas/{id}/archive:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 浏览切换前的逐消息归档
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: role
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatRecordListResp'
+
+  /chat-areas/{id}/evidence:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    get:
+      tags: [ChatArea]
+      summary: 分页查询本区域全部新旧原文证据
+      description: 列表与详情使用相同脱敏投影；已撤销正文屏蔽。
+      parameters:
+        - {name: source, in: query, schema: {type: string, enum: [user, agent, plugin, groupmgr, legacy]}}
+        - {name: status, in: query, schema: {type: string, enum: [visible, revoked]}}
+        - {name: from, in: query, schema: {type: string, format: date-time}}
+        - {name: through, in: query, schema: {type: string, format: date-time}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
+      responses:
+        '200':
+          description: 分页结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          total: {type: integer}
+                          list: {type: array, items: {$ref: '#/components/schemas/MemoryEvidence'}}
+  /chat-areas/{id}/evidence/{recordID}:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+      - {name: recordID, in: path, required: true, schema: {type: integer, format: int64, minimum: 1}}
+    get:
+      tags: [ChatArea]
+      summary: 查看本区域的脱敏证据详情
+      responses:
+        '200':
+          description: 越区或不存在返回业务状态 40057
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data: {$ref: '#/components/schemas/MemoryEvidence'}
+
+  /chat-areas/{id}/evidence/{recordID}/forget:
+    parameters:
+      - $ref: '#/components/parameters/PathID'
+    post:
+      tags: [ChatArea]
+      summary: 撤销本区域原文证据和派生记忆
+      parameters:
+        - name: recordID
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: reason
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: 操作结果。业务状态 40057 表示区域或记录不存在。
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FinalResponse'
+                  - type: object
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/ChatAreaRevocation'
 
   # ============================================================
   # Overview
@@ -2622,6 +3171,101 @@ paths:
               schema:
                 $ref: '#/components/schemas/FinalResponse'
 
+
+  /group-mgr/activity/config:
+    get:
+      tags: [GroupActivity]
+      summary: 读取独立的群聊主动活跃策略
+      responses:
+        '200':
+          description: data 为 GroupActivityConfig；升级后默认关闭
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/FinalResponse'}
+                  - {properties: {data: {$ref: '#/components/schemas/GroupActivityConfig'}}}
+    put:
+      tags: [GroupActivity]
+      summary: 保存策略并取消在途主动轮次
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GroupActivityConfig'}
+      responses:
+        '200':
+          description: 返回保存后的策略；失败不改变原配置
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FinalResponse'}
+  /group-mgr/activity/groups:
+    get:
+      tags: [GroupActivity]
+      summary: 已发现群及等待、忙碌、离线、排除等状态
+      responses:
+        '200':
+          description: data 为 GroupActivityState 数组，时间为 RFC3339
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/FinalResponse'}
+                  - {properties: {data: {type: array, items: {$ref: '#/components/schemas/GroupActivityState'}}}}
+  /group-mgr/activity/records:
+    get:
+      tags: [GroupActivity]
+      summary: 按群、时间、终态分页查询主动轮次
+      parameters:
+        - {name: group_id, in: query, schema: {type: integer, format: int64, minimum: 1}}
+        - {name: status, in: query, schema: {type: string, enum: [running, sent, silent, canceled, failed, unknown]}}
+        - {name: from, in: query, description: 包含起点, schema: {type: string, format: date-time}}
+        - {name: through, in: query, description: 不含终点, schema: {type: string, format: date-time}}
+        - {name: limit, in: query, schema: {type: integer, default: 20, maximum: 100}}
+        - {name: offset, in: query, schema: {type: integer, default: 0, minimum: 0}}
+      responses:
+        '200':
+          description: data 为 total 和 list，正文按证据撤销状态投影
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/FinalResponse'}
+                  - properties:
+                      data:
+                        type: object
+                        properties:
+                          total: {type: integer, format: int64}
+                          list: {type: array, items: {$ref: '#/components/schemas/GroupActivityRecord'}}
+  /group-mgr/activity/records/{id}:
+    get:
+      tags: [GroupActivity]
+      summary: 主动触发详情及其 ChatArea 审计投影
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: data 为 GroupActivityRecord，audit 为现有交互详情（含 events）；工具与投递均感知证据撤销
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FinalResponse'}
+  /group-mgr/activity/actions:
+    get:
+      tags: [GroupActivity]
+      summary: 查询最近 100 条群管理子操作回执，未确认成功不产生成功记忆
+      parameters:
+        - {name: group_id, in: query, schema: {type: integer, format: int64, minimum: 1}}
+        - {name: user_id, in: query, schema: {type: integer, format: int64, minimum: 1}}
+      responses:
+        '200':
+          description: data 为 GroupManagementAction 数组，回执不包含被撤回原文
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/FinalResponse'}
+                  - {properties: {data: {type: array, items: {$ref: '#/components/schemas/GroupManagementAction'}}}}
+
 components:
   securitySchemes:
     BearerAuth:
@@ -2653,6 +3297,167 @@ components:
       description: 插件目录名（非 UUID）
 
   schemas:
+    GroupActivityConfig:
+      type: object
+      required: [enabled, idle_minutes, quiet_enabled, quiet_start, quiet_end, excluded_groups, extra_prompt]
+      properties:
+        enabled: {type: boolean, default: false}
+        idle_minutes: {type: integer, minimum: 1, maximum: 43200, default: 120}
+        quiet_enabled: {type: boolean, default: true}
+        quiet_start: {type: string, example: '23:00', description: Asia/Shanghai HH:mm}
+        quiet_end: {type: string, example: '09:00', description: 可跨午夜，启用时不能等于开始时间}
+        excluded_groups: {type: array, maxItems: 2000, uniqueItems: true, items: {type: integer, format: int64, minimum: 1}}
+        extra_prompt: {type: string, maxLength: 4000}
+        updated_at: {type: string, format: date-time, readOnly: true}
+    GroupActivityState:
+      type: object
+      properties:
+        group_id: {type: integer, format: int64}
+        group_name: {type: string}
+        chat_area_id: {type: string, format: uuid}
+        observed_from: {type: string, format: date-time}
+        last_member_at: {type: string, format: date-time, nullable: true}
+        present: {type: boolean}
+        status: {type: string, enum: [waiting, busy, running, cycle_done, quiet, excluded, disabled, offline, unavailable, left]}
+    GroupActivityRecord:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        group_id: {type: integer, format: int64}
+        group_name: {type: string}
+        chat_area_id: {type: string, format: uuid}
+        last_member_at: {type: string, format: date-time, nullable: true}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time, nullable: true}
+        status: {type: string, enum: [running, sent, silent, canceled, failed, unknown]}
+        interaction_id: {type: string}
+        message_id: {type: integer, format: int64}
+        content: {type: string, description: 仅成功发送内容的脱敏证据投影}
+        forgotten: {type: boolean}
+        error: {type: string}
+        token_count: {type: integer, format: int64}
+        audit: {type: object, readOnly: true, description: 仅详情返回现有 ChatArea 交互详情}
+    GroupManagementAction:
+      type: object
+      properties:
+        violation_id: {type: integer, description: 执行时存在的违规记录 ID}
+        tool_call_id: {type: string, description: Agent 工具调用 ID}
+        id: {type: string, format: uuid}
+        group_id: {type: integer, format: int64}
+        chat_area_id: {type: string, format: uuid}
+        user_id: {type: integer, format: int64}
+        message_id: {type: integer, format: int64}
+        duration: {type: integer, description: 实际请求的秒数，解禁为 0}
+        kind: {type: string, enum: [warning, recall, mute, unmute, kick, whole_ban, card]}
+        source: {type: string, enum: [groupmgr, groupmgr_command, agent_tool]}
+        status: {type: string, enum: [succeeded, failed, unknown]}
+        summary: {type: string, description: 证据撤销后不返回正文}
+        error: {type: string}
+        interaction_id: {type: string}
+        created_at: {type: string, format: date-time}
+        projection_status: {type: string, enum: [pending, done]}
+
+    ChatAreaSessionSnapshot:
+      type: object
+      properties:
+        chat_area_id: { type: string, format: uuid }
+        area_type: { type: string, enum: [group, private] }
+        target_id: { type: integer, format: int64 }
+        token_usage: { type: integer, format: int64 }
+        metadata:
+          type: object
+          additionalProperties: true
+          description: 群快照含群名称、群号、成员数和容量。私聊快照含 QQ 号和昵称。
+        refreshed_at: { type: string, format: date-time }
+        refresh_attempt_at: { type: string, format: date-time }
+        refresh_failed: { type: boolean }
+    ChatAreaStatistics:
+      type: object
+      properties:
+        started_at: { type: string, format: date-time }
+        days:
+          type: array
+          items:
+            type: object
+            properties:
+              date: { type: string, format: date }
+              tokens: { type: integer, format: int64, nullable: true }
+              messages: { type: integer, format: int64, nullable: true }
+        top_members:
+          type: array
+          description: 群聊返回按发言数降序、同分按 QQ 升序的前 10 名。私聊返回空数组。
+          items:
+            type: object
+            properties:
+              user_id: { type: integer, format: int64 }
+              name: { type: string }
+              messages: { type: integer, format: int64 }
+    ChatAreaWordCloud:
+      type: object
+      properties:
+        started_at: { type: string, format: date-time }
+        words:
+          type: array
+          items:
+            type: object
+            properties:
+              word: { type: string }
+              count: { type: integer, format: int64 }
+    ChatAreaInteraction:
+      type: object
+      properties:
+        chat_area_id: { type: string, format: uuid }
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [agent, plugin] }
+        status:
+          type: string
+          enum: [running, completed, failed, timeout, denied, blocked, silent, partial, delivery_failed, canceled, unknown]
+        user_id: { type: integer, format: int64 }
+        entry: { type: string }
+        plugin_name: { type: string }
+        plugin_version: { type: string }
+        plugin_ppid: { type: string }
+        token_count: { type: integer, format: int64 }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+    ChatAreaInteractionList:
+      type: object
+      properties:
+        total: { type: integer, format: int64 }
+        list:
+          type: array
+          items: { $ref: '#/components/schemas/ChatAreaInteraction' }
+    ChatAreaInteractionDetail:
+      allOf:
+        - $ref: '#/components/schemas/ChatAreaInteraction'
+        - type: object
+          properties:
+            events:
+              type: array
+              items: { $ref: '#/components/schemas/ChatAreaInteractionEvent' }
+    ChatAreaInteractionEvent:
+      type: object
+      properties:
+        kind: { type: string, enum: [input, tool, execution, delivery, trigger] }
+        status: { type: string }
+        name: { type: string }
+        call_id: { type: string }
+        execution_id: { type: string, format: uuid }
+        parent_execution_id: { type: string, format: uuid }
+        target_type: { type: string }
+        target_id: { type: integer, format: int64 }
+        message_id: { type: integer, format: int64 }
+        record_id: { type: integer, format: int64 }
+        arguments: { type: string }
+        result: { type: string }
+        content: { type: string }
+        forgotten: { type: boolean }
+        redacted: { type: boolean }
+        created_at: { type: string, format: date-time }
+    ChatAreaRevocation:
+      type: object
+      properties:
+        revoked_sources: { type: integer, format: int64 }
     # ---------- 通用 ----------
     FinalResponse:
       type: object
@@ -2939,63 +3744,138 @@ components:
         - $ref: '#/components/schemas/AddMCPServerReq'
 
     # ---------- Memory ----------
-    ShortTermMemoryResp:
+    MemoryV2Item:
       type: object
+      required: [scope, chat_area_id, kind, content]
       properties:
-        id:
+        id: {type: string, format: uuid}
+        scope: {type: string, enum: [chat_area]}
+        chat_area_id: {type: string, format: uuid}
+        subject_user_id: {type: integer, format: int64}
+        kind: {type: string, enum: [fact, profile, episode, relationship, state, group_culture, legacy_summary]}
+        layer: {type: string, enum: [short, long]}
+        fact_key: {type: string}
+        content: {type: string, maxLength: 500}
+        status: {type: string, enum: [candidate, active, superseded, disabled, dormant, expired]}
+        effective_status:
           type: string
-          format: uuid
-        chat_area_id:
-          type: string
-        window_size:
-          type: integer
-          description: 滑动窗口大小
-        auto_compact:
-          type: boolean
-        created_at:
-          type: string
-          format: date-time
+          readOnly: true
+          enum: [candidate, active, superseded, disabled, dormant, expired]
+          description: 按请求时刻与 expires_at 计算；status 保留持久化状态，列表 status 筛选使用此有效状态
+        confidence: {type: number, minimum: 0, maximum: 1}
+        importance: {type: number, minimum: 0, maximum: 1}
+        version: {type: integer, minimum: 1}
+        supersedes_id: {type: string, format: uuid, nullable: true}
+        strength: {type: number, minimum: 0, maximum: 1}
+        effective_strength: {type: number, minimum: 0, maximum: 1, readOnly: true}
+        decay_days: {type: integer, minimum: 1}
+        protection: {type: number, minimum: 0, maximum: 1}
+        reinforcement_count: {type: integer, minimum: 0}
+        pinned_at: {type: string, format: date-time, nullable: true}
+        dormant_at: {type: string, format: date-time, nullable: true}
+        grace_expires_at: {type: string, format: date-time, nullable: true}
+        plugin_ppid: {type: string}
+        plugin_execution_id: {type: string, format: uuid}
+        expires_at: {type: string, format: date-time, description: state 类型必填，晚于当前时间且不超过未来 180 天}
+        metadata: {type: object, additionalProperties: true}
 
-    UpdateShortTermMemoryReq:
+    MemoryV2Policy:
       type: object
+      required: [working_ttl_seconds, working_window, formation_threshold, idle_formation_seconds, plugin_output, plugin_long_term, enabled]
       properties:
-        window_size:
-          type: integer
-        auto_compact:
-          type: boolean
-      required: [window_size, auto_compact]
+        working_ttl_seconds: {type: integer, minimum: 1, maximum: 2592000}
+        working_window: {type: integer, minimum: 1, maximum: 1000}
+        formation_threshold: {type: integer, minimum: 1}
+        idle_formation_seconds: {type: integer, minimum: 0}
+        short_decay_days: {type: integer, minimum: 1, default: 30}
+        long_decay_days: {type: integer, minimum: 1, default: 200}
+        protection_line: {type: number, minimum: 0, maximum: 1, default: 0.5}
+        dormant_threshold: {type: number, minimum: 0, maximum: 1, default: 0.1}
+        dormant_grace_days: {type: integer, minimum: 1, default: 30}
+        plugin_output: {type: string, enum: [working, none]}
+        plugin_long_term: {type: string, enum: [explicit, extract]}
+        enabled: {type: boolean}
 
-    LongTermMemoryResp:
+    MemoryEvidence:
       type: object
       properties:
-        id:
-          type: string
-          format: uuid
-        chat_area_id:
-          type: string
-        hot_area_size:
-          type: integer
-        hot_memory_ttl:
-          type: integer
-          description: 热区 TTL（秒）
-        created_at:
-          type: string
-          format: date-time
+        id: {type: integer, format: int64}
+        chat_area_id: {type: string, format: uuid}
+        user_id: {type: integer, format: int64}
+        role: {type: string}
+        source: {type: string}
+        source_ref: {type: string}
+        content: {type: string, description: 已撤销或敏感正文为空}
+        tool_summary: {type: string}
+        created_at: {type: string, format: date-time}
+        forgotten_at: {type: string, format: date-time, nullable: true}
+        referenced_count: {type: integer}
+        redacted: {type: boolean}
+    PluginMemoryCatalogItem:
+      type: object
+      properties:
+        plugin_ppid: {type: string}
+        name: {type: string}
+        description: {type: string}
+        version: {type: string}
+        installed: {type: boolean}
+        is_active: {type: boolean}
+        policy_source: {type: string, enum: [manifest, override]}
+        manifest: {$ref: '#/components/schemas/MemoryV2PluginPolicy'}
+        override: {$ref: '#/components/schemas/MemoryV2PluginPolicy'}
+        current: {$ref: '#/components/schemas/MemoryV2PluginPolicy'}
 
-    UpdateLongTermMemoryReq:
+    MemoryV2MigrationRun:
       type: object
       properties:
-        hot_area_size:
-          type: integer
-        hot_memory_ttl:
-          type: integer
-          description: 热区 TTL（秒）
-      required: [hot_area_size, hot_memory_ttl]
+        id: {type: string, format: uuid}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time, nullable: true}
+        status: {type: string, enum: [running, completed, failed]}
+        added: {type: integer}
+        reused: {type: integer}
+        skipped: {type: integer}
+        failed: {type: integer}
+    MemoryV2MigrationStatus:
+      type: object
+      properties:
+        last_run: {$ref: '#/components/schemas/MemoryV2MigrationRun'}
+        imported_legacy_summaries: {type: integer, format: int64}
+        imported_style_candidates: {type: integer, format: int64}
+        pending_formation: {type: integer, format: int64}
+        running_formation: {type: integer, format: int64}
+        pending_outbox: {type: integer, format: int64}
+        running_outbox: {type: integer, format: int64}
+        failed_outbox: {type: integer, format: int64}
+
+    MemoryV2PersonaItem:
+      type: object
+      required: [layer, content]
+      properties:
+        id: {type: string, format: uuid}
+        layer: {type: string, enum: [learned_style, autobiographical]}
+        content: {type: string}
+        status: {type: string, enum: [candidate, active, disabled]}
+        confidence: {type: number, minimum: 0, maximum: 1}
+        source: {type: string, readOnly: true}
+        created_at: {type: string, format: date-time, readOnly: true}
+        updated_at: {type: string, format: date-time, readOnly: true}
+
+    MemoryV2PluginPolicy:
+      type: object
+      required: [output, long_term]
+      properties:
+        id: {type: string, format: uuid}
+        plugin_ppid: {type: string, readOnly: true}
+        output: {type: string, enum: [working, none]}
+        long_term: {type: string, enum: [explicit, extract]}
 
     # ---------- Prompt ----------
     PromptResp:
       type: object
       properties:
+        source: {type: string}
+        updated_at: {type: string, format: date-time}
         id:
           type: string
           format: uuid
@@ -3014,6 +3894,29 @@ components:
         created_at:
           type: string
           format: date-time
+
+    PromptPreviewResp:
+      type: object
+      properties:
+        version:
+          type: string
+        hash:
+          type: string
+          description: 静态系统指令内容的 SHA-256
+        bytes:
+          type: integer
+        runes:
+          type: integer
+        estimated_tokens:
+          type: integer
+          description: 中英文混合启发式 token 估算，仅用于预算预警
+        warnings:
+          type: array
+          items:
+            type: string
+        content:
+          type: string
+      required: [version, hash, bytes, runes, estimated_tokens, warnings, content]
 
     AddPromptReq:
       type: object
@@ -3298,6 +4201,7 @@ components:
     ChatRecordResp:
       type: object
       properties:
+        forgotten_at: { type: string, format: date-time }
         id:
           type: integer
           format: int64
@@ -3688,6 +4592,7 @@ components:
     AgentLoopResp:
       type: object
       properties:
+        entry: {type: string, enum: [react, group_activity], description: 真实成员消息或群聊主动触发}
         id:
           type: string
         chat_area_id:
@@ -3798,7 +4703,7 @@ components:
           type: boolean
         relevance_prompt:
           type: string
-          description: 相关性检测自定义提示词（空=默认）
+          description: 相关性检测补充策略（空=仅使用默认；不可替换安全内核和 JSON 契约）
         relevance_model:
           type: string
           description: 相关性检测专用 Text Provider ID（空=默认）
@@ -3826,6 +4731,7 @@ components:
           type: boolean
         relevance_prompt:
           type: string
+          description: 相关性检测补充策略（不可替换安全内核和 JSON 契约）
         relevance_model:
           type: string
         relevance_timeout:

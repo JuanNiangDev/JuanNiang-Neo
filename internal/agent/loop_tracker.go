@@ -15,7 +15,8 @@ type AgentLoop struct {
 	MessageType string    `json:"message_type"` // private / group
 	TargetID    int64     `json:"target_id"`    // 私聊: user_id; 群聊: group_id
 	UserID      int64     `json:"user_id"`
-	UserMsg     string    `json:"user_msg"`     // 用户原始请求
+	UserMsg     string    `json:"user_msg"` // 用户原始请求
+	Entry       string    `json:"entry,omitempty"`
 	CurrentTool string    `json:"current_tool"` // 当前正在执行的工具；空表示思考/生成中
 	StartedAt   time.Time `json:"started_at"`   // 循环开始时间
 }
@@ -43,6 +44,9 @@ func (t *LoopTracker) Register(l *AgentLoop) string {
 	}
 	if l.StartedAt.IsZero() {
 		l.StartedAt = time.Now()
+	}
+	if l.Entry == "" {
+		l.Entry = "react"
 	}
 	t.loops[l.ID] = l
 	return l.ID

@@ -1,7 +1,7 @@
 <template>
   <div>
     <div class="page-header">
-      <div class="page-title">Tool 管理</div>
+      <h1 class="page-title">Tool 管理</h1>
       <div class="page-subtitle">内置工具运行时常驻 (仅展示), 自定义工具支持启停</div>
     </div>
     <v-alert type="info" variant="tonal" class="mb-4" density="compact">

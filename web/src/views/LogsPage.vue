@@ -1,7 +1,7 @@
 <template>
   <div>
     <div class="page-header">
-      <div class="page-title">系统日志</div>
+      <h1 class="page-title">系统日志</h1>
       <div class="page-subtitle">最近 250 条日志记录</div>
     </div>
 

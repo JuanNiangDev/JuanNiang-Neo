@@ -9,10 +9,9 @@
     :temporary="$vuetify.display.mobile"
   >
     <div class="d-flex align-center ps-4 pe-3 py-3" style="min-height: 64px; gap: 10px; flex-shrink: 0">
-      <img v-if="logoExists" src="/site_logo.png" alt="Logo" style="height: 30px; width: 30px; border-radius: 8px; flex-shrink: 0" @error="logoExists = false" />
+      <img v-if="logoExists" src="/login-logo.webp" alt="" style="height: 30px; width: 30px; border-radius: 8px; flex-shrink: 0" @error="logoExists = false" />
       <div class="d-flex flex-column" style="line-height: 1.1">
-        <span class="font-weight-bold" style="color: rgb(var(--v-theme-on-surface)); font-size: 15px; white-space: nowrap">JuanNiang-Neo</span>
-        <span class="text-caption" style="color: rgba(var(--v-theme-on-surface), 0.55); font-size: 11px">智能管理控制台</span>
+        <span class="brand-wordmark console-wordmark">JuanNiang-Neo</span>
       </div>
     </div>
 
@@ -41,6 +40,7 @@
             :to="item.to"
             :title="item.title"
             :prepend-icon="item.icon"
+            :active="item.to === '/chat-areas' && route.path.startsWith('/chat-areas/') ? true : undefined"
             active-color="primary"
             :exact="item.to === '/dashboard'"
           />
@@ -58,10 +58,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { useDisplay } from 'vuetify'
 import { useAppStore } from '@/stores/app'
 
 const appStore = useAppStore()
+const route = useRoute()
+const { mobile } = useDisplay()
 const logoExists = ref(true)
 
 const openedGroups = ref<string[]>(['概览', '核心配置'])
@@ -94,8 +98,7 @@ const navGroups = [
       { title: 'Prompts', icon: 'mdi-text-box-edit-outline', to: '/prompts' },
       { title: 'Skills', icon: 'mdi-lightning-bolt', to: '/skills' },
       { title: 'Tools', icon: 'mdi-tools', to: '/tools' },
-      { title: 'Sessions', icon: 'mdi-chat-processing-outline', to: '/sessions' },
-      { title: 'Memory', icon: 'mdi-memory', to: '/memory' },
+      { title: 'Agent 记忆', icon: 'mdi-head-snowflake-outline', to: '/memory-v2' },
       { title: '知识库', icon: 'mdi-book-open-variant', to: '/knowledge' },
       { title: 'Agent 循环', icon: 'mdi-brain', to: '/agent-loops' },
     ],
@@ -112,8 +115,7 @@ const navGroups = [
     title: '数据与安全',
     icon: 'mdi-shield-account-outline',
     items: [
-      { title: 'Chat Areas', icon: 'mdi-forum-outline', to: '/chat-areas' },
-      { title: 'Chat Records', icon: 'mdi-message-text-outline', to: '/chat-records' },
+      { title: '聊天区域', icon: 'mdi-forum-outline', to: '/chat-areas' },
       { title: '黑名单', icon: 'mdi-shield-account-outline', to: '/acl' },
     ],
   },
@@ -135,8 +137,14 @@ const navGroups = [
 			{ title: 'T2I', icon: 'mdi-image-auto-adjust', to: '/t2i' },
 			{ title: 'Sandbox', icon: 'mdi-code-braces-box', to: '/sandbox' },
 			{ title: 'RAG 向量', icon: 'mdi-vector-polyline', to: '/rag' },
-			{ title: '修改密码', icon: 'mdi-key-change', to: '/settings' },
+			{ title: '关于', icon: 'mdi-information-outline', to: '/settings' },
 		],
 	},
 ]
+watch(mobile, (isMobile) => appStore.setSidebar(!isMobile), { immediate: true })
+watch(() => route.path, (path) => {
+  const group = navGroups.find(({ items }) => items.some(({ to }) => path === to || path.startsWith(to + '/')))
+  if (group && !openedGroups.value.includes(group.title)) openedGroups.value.push(group.title)
+  if (mobile.value) appStore.setSidebar(false)
+}, { immediate: true })
 </script>

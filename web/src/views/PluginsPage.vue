@@ -1,8 +1,7 @@
 <template>
   <div>
     <div class="page-header">
-      <div class="page-title">Plugin 管理</div>
-      <div class="page-subtitle">管理 Lua 插件，支持 ZIP 上传</div>
+      <h1 class="page-title">Plugin 管理</h1>
     </div>
     <div class="d-flex justify-end mb-4" style="gap:12px">
       <v-btn color="warning" variant="tonal" prepend-icon="mdi-refresh" @click="handleReloadAll" :loading="reloading">重载全部</v-btn>

@@ -1,7 +1,7 @@
 <template>
   <div>
     <div class="page-header">
-      <div class="page-title">CronJob 定时任务</div>
+      <h1 class="page-title">CronJob 定时任务</h1>
       <div class="page-subtitle">在指定时间触发已配置插件的 on_cronjob 回调</div>
     </div>
     <div class="d-flex justify-end mb-4">
@@ -205,10 +205,7 @@ onMounted(fetch)
   border-radius: 4px;
   overflow: hidden;
 }
-.editor-wrapper :deep(.cm-editor) {
-  outline: none !important;
-}
-.editor-wrapper :deep(.cm-focused) {
-  outline: none !important;
+.editor-wrapper:focus-within {
+  border-color: rgb(var(--v-theme-primary));
 }
 </style>

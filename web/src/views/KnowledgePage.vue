@@ -2,7 +2,6 @@
   <div>
     <div class="page-header">
       <div class="page-title"><v-icon class="me-2" color="primary">mdi-book-open-variant</v-icon>知识库</div>
-      <div class="page-subtitle">对话前自动匹配并注入提示词（首选 RAG 语义检索，未配置时降级 SQL 匹配）</div>
     </div>
 
     <div class="d-flex justify-end mb-4" style="gap: 12px">

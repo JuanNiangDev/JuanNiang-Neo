@@ -1,6 +1,7 @@
 package pluggin
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"JuanNiang-Neo/internal/adapter"
 	"JuanNiang-Neo/internal/metrics"
 
+	"github.com/google/uuid"
 	lua "github.com/yuin/gopher-lua"
 )
 
@@ -23,6 +25,11 @@ type OutboundEvent struct {
 	Time         int64
 	Msg          any
 	Nodes        []adapter.ForwardNode
+	Execution    PluginExecutionContext
+	Memory       string
+	AllowExtract bool
+	ReceiptID    string
+	Status       string
 }
 
 // emitOutboundAsync 异步将插件出站消息派发给订阅 on_outbound_message 的其它插件。
@@ -34,7 +41,36 @@ func (pe *PluginEngine) emitOutboundAsync(ev OutboundEvent) {
 	if ev.Time == 0 {
 		ev.Time = time.Now().Unix()
 	}
-	go pe.dispatchOutboundMessage(ev)
+	if ev.ReceiptID == "" {
+		ev.ReceiptID = uuid.NewString()
+	}
+	ev.Status = "sent"
+	go func() {
+		content := safePluginOutputSummary(ev)
+		if pe.memorySink != nil && ev.Memory != PluginMemoryNone && content != "" {
+			_ = pe.memorySink.RecordOutput(context.Background(), PluginOutput{
+				Execution: ev.Execution, MessageType: ev.MessageType, TargetID: ev.TargetID,
+				MessageID: ev.MessageID, ReceiptID: ev.ReceiptID, SendKind: ev.SendKind, Content: content,
+				Memory: ev.Memory, AllowExtract: ev.AllowExtract,
+			})
+		}
+		if pe.auditSink != nil {
+			pe.activateAudit(ev.Execution)
+			pe.auditSink.AuditPluginOutput(ev, content)
+		}
+		pe.dispatchOutboundMessage(ev)
+	}()
+}
+
+func (pe *PluginEngine) auditFailedSend(execution PluginExecutionContext, messageType string, targetID int64, kind string) {
+	if pe.auditSink != nil {
+		pe.activateAudit(execution)
+		pe.auditSink.AuditPluginOutput(OutboundEvent{
+			Execution: execution, MessageType: messageType, TargetID: targetID,
+			SendKind: kind, ReceiptID: uuid.NewString(), Status: "failed", Time: time.Now().Unix(),
+		}, "")
+	}
+	pe.finishDirectSendExecution(execution, "failed")
 }
 
 func outboundCurrentEvent(ev OutboundEvent) EventData {
@@ -69,20 +105,26 @@ func (pe *PluginEngine) dispatchOutboundMessage(ev OutboundEvent) {
 			p.stateMu.Unlock()
 			continue
 		}
-		prevEv := p.currentEv
+		prevEv, prevExecution := p.currentEv, p.currentExecution
 		p.currentEv = outboundCurrentEvent(ev)
+		p.currentExecution = ev.Execution
+		execution := pe.beginExecutionWithParent(p, p.currentEv, "on_outbound_message", ev.Execution.ID)
+		p.currentExecution = execution
 		table := outboundEventToLua(p.State, ev)
 		p.State.Push(fn)
 		p.State.Push(table)
 		start := time.Now()
+		status := "completed"
 		if err := p.State.PCall(1, 0, nil); err != nil {
+			status = "failed"
 			log.Error("插件 on_outbound_message 错误", "plugin", p.Manifest.Name, "source_plugin", ev.SourcePlugin, "err", err)
 			metrics.PluginHookErrorsTotal.WithLabelValues(filepath.Base(p.Dir), "on_outbound_message").Inc()
 		} else {
 			metrics.PluginHookDuration.WithLabelValues(filepath.Base(p.Dir), "on_outbound_message").Observe(time.Since(start).Seconds())
 		}
-		p.currentEv = prevEv
+		p.currentEv, p.currentExecution = prevEv, prevExecution
 		p.stateMu.Unlock()
+		pe.finishExecution(execution, status)
 	}
 }
 

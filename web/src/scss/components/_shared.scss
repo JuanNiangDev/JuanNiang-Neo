@@ -5,13 +5,6 @@
   border-radius: $radius-card !important;
   border: 1px solid rgba(var(--v-theme-on-surface), 0.07);
   background: rgb(var(--v-theme-card-bg)) !important;
-  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
-
-  &:hover {
-    transform: translateY(-2px);
-    border-color: rgba(var(--v-theme-primary), 0.35);
-    box-shadow: $box-shadow-hover !important;
-  }
 
   .stat-icon {
     width: 46px;
@@ -21,28 +14,63 @@
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    &.pink   { background: rgba(255, 92, 138, 0.14);  color: #ff5c8a; }
-    &.blue   { background: rgba(96, 165, 250, 0.14);  color: #60a5fa; }
-    &.green  { background: rgba(52, 211, 153, 0.14);  color: #34d399; }
-    &.orange { background: rgba(251, 191, 36, 0.14);  color: #fbbf24; }
-    &.purple { background: rgba(167, 139, 250, 0.14); color: #a78bfa; }
-    &.teal   { background: rgba(45, 212, 191, 0.14);  color: #2dd4bf; }
+    background: rgba(var(--v-theme-primary), 0.12);
+    color: rgb(var(--v-theme-primary));
+
+    &.green { background: rgba(var(--v-theme-success), 0.12); color: rgb(var(--v-theme-success)); }
+    &.orange { background: rgba(var(--v-theme-warning), 0.12); color: rgb(var(--v-theme-warning)); }
+    &.error { background: rgba(var(--v-theme-error), 0.12); color: rgb(var(--v-theme-error)); }
   }
+}
+
+/* ===== 品牌字标 ===== */
+.brand-wordmark {
+  font-family: 'Rajdhani', sans-serif;
+  font-weight: 700;
+  font-style: italic;
+  letter-spacing: 0.015em;
+  white-space: nowrap;
+  color: rgb(var(--v-theme-on-surface));
+  transition: color 280ms ease;
+}
+
+html[data-theme='light'] .brand-wordmark {
+  color: rgb(var(--v-theme-on-surface-variant));
+}
+
+.console-wordmark {
+  font-size: 1.125rem;
+  line-height: 1.15;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand-wordmark { transition: none; }
 }
 
 /* ===== 页面标题 ===== */
 .page-header {
-  margin-bottom: 24px;
+  margin-bottom: clamp(16px, 2.2vw, 26px);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+
+  & > * { min-width: 0; }
+
   .page-title {
-    font-size: 22px;
+    font-size: clamp(1.375rem, 1rem + 0.8vw, 1.75rem);
+    line-height: 1.25;
+    overflow-wrap: anywhere;
     font-weight: 700;
     letter-spacing: -0.3px;
     color: rgb(var(--v-theme-on-surface));
   }
   .page-subtitle {
-    font-size: 13.5px;
-    color: rgba(var(--v-theme-on-surface), 0.5);
-    margin-top: 4px;
+    flex-basis: 100%;
+    font-size: 0.875rem;
+    color: rgb(var(--v-theme-on-surface-variant));
+    overflow-wrap: anywhere;
   }
 }
 
@@ -54,10 +82,10 @@
   display: inline-block;
   margin-right: 8px;
   flex-shrink: 0;
-  &.active   { background: #34d399; box-shadow: 0 0 8px rgba(52, 211, 153, 0.5); }
-  &.inactive { background: #565f6d; }
-  &.warning  { background: #fbbf24; box-shadow: 0 0 8px rgba(251, 191, 36, 0.5); }
-  &.error    { background: #f87171; box-shadow: 0 0 8px rgba(248, 113, 113, 0.5); }
+  &.active   { background: rgb(var(--v-theme-success)); }
+  &.inactive { background: rgb(var(--v-theme-secondary)); }
+  &.warning  { background: rgb(var(--v-theme-warning)); }
+  &.error    { background: rgb(var(--v-theme-error)); }
 }
 
 /* ===== 代码块 ===== */
@@ -80,27 +108,4 @@
   padding: 48px 24px;
   .empty-icon { font-size: 64px; opacity: 0.15; margin-bottom: 16px; }
   .empty-text { font-size: 16px; color: rgba(var(--v-theme-on-surface), 0.35); }
-}
-
-/* ===== 顶栏品牌区 ===== */
-.header-brand-box {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 14px;
-  border: 1px solid rgba(var(--v-theme-primary), 0.35);
-  border-radius: $radius-pill;
-  background: rgba(var(--v-theme-primary), 0.08);
-  transition: all 0.2s;
-  &:hover {
-    background: rgba(var(--v-theme-primary), 0.14);
-    box-shadow: 0 0 0 4px rgba(var(--v-theme-primary), 0.06);
-  }
-  .brand-text {
-    font-size: 16px;
-    font-weight: 700;
-    color: rgb(var(--v-theme-primary));
-    letter-spacing: -0.2px;
-    user-select: none;
-  }
 }

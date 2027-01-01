@@ -37,6 +37,10 @@ enabled: true
 permissions:
   - onebot11
   - cache
+  - memory
+memory:
+  output: working
+  long_term: explicit
 ```
 
 | 字段 | 类型 | 说明 |
@@ -49,6 +53,8 @@ permissions:
 | `permissions` | string[] | 申请的权限，决定哪些全局表被注入 |
 | `system` | bool | 系统插件（undeletable / unstoppable），仅内置 `system` 用 |
 | `enabled` | bool | 是否在 `LoadAll` 时加载 |
+| `memory.output` | `working` / `none` | 成功发送的输出是否进入目标 ChatArea 工作记忆；默认 `working` |
+| `memory.long_term` | `explicit` / `extract` | 仅显式 `remember`，或允许从非敏感输出抽取候选；默认 `explicit` |
 
 ## 3. 编写入口 — `main.lua`
 
@@ -103,6 +109,7 @@ SDK 仅是 Go 注入全局表的再导出（`jn.log = log` 等），不引入额
 | `jn.http` | `http` | HTTP 请求 |
 | `jn.database` | `database` | 数据库 |
 | `jn.cache` | `cache` | Redis 缓存 |
+| `jn.memory` | `memory` | 向当前 execution 的 ChatArea 提交结构化记忆候选 |
 | `jn.t2i` | `t2i` | 文生图 |
 | `jn.sandbox` | `sandbox` | 代码沙箱 |
 | `jn.agent` | `agent` | Agent 操作接口 |
@@ -587,7 +594,45 @@ jn.agent.set_provider_active("uuid", true)   -- 启用
 | 函数 | 返回 | 说明 |
 |------|------|------|
 | `agent.get_current_chat_area() → table` | `{post_type, message_type, user_id, group_id, chat_area_id}` | 当前正在处理的消息所属 ChatArea |
-| `agent.compact_memory() → string [, err]` | | Compact 当前 ChatArea 短期记忆：LLM 压缩为摘要写入长期记忆，随后窗口清理为只保留最近 10 条消息（需 Text LLM Provider） |
+| `agent.compact_memory() → string [, err]` | | 立即排队当前 ChatArea 的 Memory V2 形成任务。成功返回表示已受理，后台生成工作摘要和有来源的记忆条目。Redis 窗口继续按容量和 TTL 保留。 |
+
+### Memory V2 插件契约
+
+权限：`memory`。旧插件无需修改：成功发送的结果默认进入目标 ChatArea 的工作
+记忆，但不会自动成为长期事实。插件业务数据库仍是事实来源，Memory 只保存供
+对话理解的摘要。
+
+```lua
+-- 显式提交当前 execution / ChatArea 的长期候选
+local ok, err = jn.memory.remember({
+  kind = "fact", -- fact | episode | state
+  content = "用户已在本群启用每日提醒",
+  dedupe_key = "daily-reminder:12345",
+  ttl_seconds = 86400,
+  subject_user_id = 12345,
+  importance = 0.5,
+})
+
+-- 单次发送覆盖 manifest；原数字 reply_to 参数继续兼容
+jn.onebot11.send_group_msg(group_id, "本次临时验证码是……", {
+  reply_to = message_id,
+  memory = "none", -- working | none
+})
+
+-- 命令 handler 也可返回结构化回复
+return true, { message = "一次性结果", memory = "none" }
+```
+
+约束：
+
+- 只能写当前 execution 所属 ChatArea，不能写 `agent:global` 或其他群/私聊。
+- `remember` 只创建候选，仍经过权限、敏感、长度（默认 500 字）、TTL 与幂等校验。
+- `state` 必须有 TTL；`fact` 必须有稳定 `dedupe_key`；插件与 ChatArea/subject
+  会共同参与幂等键。
+- OTP、密码、Token、Cookie、验证码、支付信息、精确位置等即使误标
+  `working` 也会强制丢弃。
+- 图片、文件、合并转发只保存安全摘要，不保存 base64、临时 URL 或本地路径。
+- cron/webhook 输出可以进入实际目标 ChatArea，但不会推断用户偏好。
 
 ## SDK 模块: `jn.llm`
 

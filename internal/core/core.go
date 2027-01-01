@@ -5,16 +5,15 @@ import (
 	"os"
 	"sync"
 
+	"github.com/redis/go-redis/v9"
+	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
+
 	"JuanNiang-Neo/internal/core/acl"
 	"JuanNiang-Neo/internal/core/cache"
 	"JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/models"
-
 	"JuanNiang-Neo/internal/logging"
-
-	"github.com/redis/go-redis/v9"
-	"golang.org/x/crypto/bcrypt"
-	"gorm.io/gorm"
 )
 
 var log = logging.NewModule("core")
@@ -30,9 +29,6 @@ func AutoMigrate(db *gorm.DB) error {
 		&models.Prompt{},
 		&models.ChatArea{},
 		&models.Session{},
-		&models.ShortTermMemory{},
-		&models.LongTermMemory{},
-		&models.LongTermMemoryItem{},
 		&models.BackgroundTask{},
 		&models.ChatRecord{},
 		&models.Plugin{},
@@ -44,7 +40,6 @@ func AutoMigrate(db *gorm.DB) error {
 		&models.WebhookConfig{},
 		&models.CronJob{},
 		&models.ReplyStrategyConfig{},
-		&models.SkillMemory{},
 		&models.TokenUsageDaily{},
 		&models.KnowledgeItem{},
 		&models.ImageAsset{},
@@ -152,16 +147,10 @@ func Init(ctx context.Context, db *gorm.DB, redisClient *redis.Client) (*Core, e
 			return
 		}
 
-		// 长期记忆语义召回索引：pg_trgm 三元组倒排（GIN），加速 content ILIKE 子串匹配
-		// 仅 PostgreSQL 方言生效（SQLite 测试环境无此扩展，跳过）。
-		// 托管 PG（RDS/Cloud SQL 等）常禁止 CREATE EXTENSION 权限：失败降级 Warn，
-		// 语义召回自动回退 recent/SQL 匹配——与 RAG/群管理「降级不报错」设计一致，不阻断启动。
+		// V2 的内容索引在 Memory Runtime 中创建。
 		if db.Dialector.Name() == "postgres" {
 			if err := db.Exec("CREATE EXTENSION IF NOT EXISTS pg_trgm").Error; err != nil {
-				log.Warn("pg_trgm 扩展创建失败，长期记忆语义召回降级为 recent/SQL 匹配", "err", err)
-			} else if err := db.Exec("CREATE INDEX IF NOT EXISTS idx_ltm_content_trgm " +
-				"ON long_term_memory_items USING GIN (content gin_trgm_ops)").Error; err != nil {
-				log.Warn("长期记忆 trgm 索引创建失败，语义召回降级", "err", err)
+				log.Warn("pg_trgm 扩展不可用", "err", err)
 			}
 		}
 

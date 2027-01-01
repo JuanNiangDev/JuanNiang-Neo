@@ -16,15 +16,13 @@
 
 .sidebar-nav {
   flex: 1;
-  overflow-y: auto;
-  overflow-x: hidden;
   padding: 8px 10px !important;
 
   .v-list-item {
     border-radius: 10px !important;
     margin-bottom: 2px;
     min-height: 42px;
-    color: var(--v-theme-sidebar-text, #8b93a5);
+    color: rgb(var(--v-theme-sidebar-text));
     transition: background 0.15s ease, color 0.15s ease;
 
     &:hover {
@@ -48,7 +46,6 @@
         height: 20px;
         border-radius: 0 3px 3px 0;
         background: rgb(var(--v-theme-primary));
-        box-shadow: 0 0 10px rgba(var(--v-theme-primary), 0.5);
       }
 
       .v-list-item__prepend .v-icon { color: rgb(var(--v-theme-primary)) !important; }
@@ -67,7 +64,7 @@
     > .v-list-group__activator > .v-list-item {
       border-radius: 10px !important;
       min-height: 42px;
-      color: var(--v-theme-sidebar-text, #8b93a5);
+      color: rgb(var(--v-theme-sidebar-text));
       font-weight: 600;
 
       &:hover {

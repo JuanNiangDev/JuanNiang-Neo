@@ -3,12 +3,19 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-
-	"JuanNiang-Neo/internal/adapter"
+	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/cloudwego/eino/adk"
 	einotool "github.com/cloudwego/eino/components/tool"
+
+	"JuanNiang-Neo/internal/adapter"
+	"JuanNiang-Neo/internal/agent/tool"
+	"JuanNiang-Neo/internal/groupactivity"
+	"JuanNiang-Neo/internal/memory/modules"
 )
 
 // JuanNiangMiddleware 是 Eino ChatModelAgent 的自定义中间件，
@@ -36,6 +43,11 @@ func (m *JuanNiangMiddleware) BeforeAgent(
 ) (context.Context, *adk.ChatModelAgentContext, error) {
 	// 从 context 读取 per-message 指令（由 handleMessage 通过 WithMsgSessionCtx 注入）
 	if sc := GetMsgSessionCtx(ctx); sc != nil {
+		if sc.Activity != nil {
+			if err := sc.Activity.Guard(ctx); err != nil {
+				return ctx, runCtx, err
+			}
+		}
 		if sc.DynamicInstruction != "" {
 			runCtx.Instruction = sc.DynamicInstruction
 		}
@@ -87,16 +99,58 @@ type MsgSessionCtx struct {
 	Admins             []string // 当前消息透传的管理员 QQ 列表（高危工具权限校验用）
 	SessionCtxStr      string   // buildSessionContext 的输出
 	RecentMsgsFn       func(ctx context.Context, msgType string, targetID int64, limit int) ([]string, error)
-	DynamicInstruction string // 注入给 Eino Agent 的系统指令
-	AgentLite          bool   // 精简模式：禁用所有工具
-	StripMarkdown      bool   // 去除 Markdown 格式
-	DisableSplit       bool   // 禁用分段回复
-	LoopID             string // 当前消息对应的 Agent 循环 ID（LoopTracker 用）
+	DynamicInstruction string   // 注入给 Eino Agent 的系统指令
+	AgentLite          bool     // 精简模式：禁用所有工具
+	StripMarkdown      bool     // 去除 Markdown 格式
+	DisableSplit       bool     // 禁用分段回复
+	LoopID             string   // 当前消息对应的 Agent 循环 ID（LoopTracker 用）
+	ChatAreaID         string   // Memory V2 namespace 所属 ChatArea
+	MemoryQuery        string   // 当前批次归一化查询
+	CurrentMessageIDs  []string // 当前输入已包含的消息，避免工作窗口重复注入
 
-	// PermDenied 工具权限被拒原因（非空=本轮已有 admin_only 工具被拒绝）。
-	// 设置后：后续所有工具调用被短路，且最终回复固定为权限说明，
-	// 防止 LLM 无视拒绝结果编造"已执行"。
-	PermDenied string
+	permissionDenied atomic.Bool
+	Activity         *groupactivity.Request
+	Audit            *agentInteraction
+}
+
+// MemoryContextMiddleware 在 JuanNiangMiddleware 完成基础指令和工具权限装配后，
+// 统一注入当前 ChatArea 记忆；召回故障只降级，不阻断主 Agent。
+type MemoryContextMiddleware struct {
+	*adk.BaseChatModelAgentMiddleware
+	h *HagoCenter
+}
+
+func (m *MemoryContextMiddleware) BeforeAgent(ctx context.Context, runCtx *adk.ChatModelAgentContext) (context.Context, *adk.ChatModelAgentContext, error) {
+	sc := GetMsgSessionCtx(ctx)
+	if sc == nil {
+		return ctx, runCtx, nil
+	}
+	memoryContext := ""
+	if m != nil && m.h != nil && m.h.MemoryV2 != nil && sc.ChatAreaID != "" && m.h.memoryV2Active(sc.ChatAreaID) {
+		bundle, err := m.h.MemoryV2.Service.Recall(ctx, modules.RecallRequest{
+			ChatAreaID: sc.ChatAreaID, CurrentUserID: msgUserID(ctx), Query: sc.MemoryQuery,
+			Consumer: modules.ConsumerAgent, TokenBudget: 1400, Timeout: 1500 * time.Millisecond,
+			ExcludeWorkingMessageIDs: sc.CurrentMessageIDs,
+		})
+		if err == nil {
+			memoryContext = recallBundleText(bundle)
+		}
+	}
+	if strings.Contains(runCtx.Instruction, memoryContextMarker) {
+		runCtx.Instruction = strings.Replace(runCtx.Instruction, memoryContextMarker, memoryContext, 1)
+	} else if memoryContext != "" {
+		runCtx.Instruction += "\n\n" + memoryContext
+	}
+	return ctx, runCtx, nil
+}
+
+func (m *MemoryContextMiddleware) AfterAgent(ctx context.Context, _ *adk.ChatModelAgentState) (context.Context, error) {
+	if sc := GetMsgSessionCtx(ctx); m != nil && m.h != nil && m.h.MemoryV2 != nil && sc != nil && sc.ChatAreaID != "" && m.h.memoryV2Observe(sc.ChatAreaID) {
+		queueCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = m.h.MemoryV2.Service.QueueFormation(queueCtx, sc.ChatAreaID)
+	}
+	return ctx, nil
 }
 
 type msgSessionKey struct{}
@@ -174,6 +228,8 @@ func isAdminToolCallAllowed(adminOnly bool, toolName, argsJSON string, userID in
 // 注：ACL 只管理聊天黑名单，工具调用不再受 ACL 限制；"仅管理员"工具的权限由
 // 本处基于当前消息发送者 + Admins 列表做强制校验（防提示词注入诱导对第三方
 // 执行敏感操作；机器人自主禁言/踢出当前对话者本人属于自防御，予以放行）。
+const permissionDeniedReply = "该操作仅限管理员执行，已被系统拒绝，未执行任何操作。请如实告知用户没有权限。"
+
 func (m *JuanNiangMiddleware) WrapInvokableToolCall(
 	ctx context.Context,
 	endpoint adk.InvokableToolCallEndpoint,
@@ -185,10 +241,26 @@ func (m *JuanNiangMiddleware) WrapInvokableToolCall(
 		log.Info("Eino tool call", "tool", toolName, "call_id", tCtx.CallID, "args_len", len(argsJSON))
 
 		sc := GetMsgSessionCtx(ctx)
+		status, summary := "completed", ""
+		if sc != nil && sc.Audit != nil {
+			defer func() {
+				auditArgs, auditResult := toolAuditText(sc.Msg, toolName, argsJSON, summary)
+				sc.Audit.captureTool(tCtx.CallID, toolName, auditArgs, status, auditResult)
+			}()
+		}
+
+		if sc != nil && sc.Activity != nil {
+			if err := sc.Activity.Guard(ctx); err != nil {
+				status = "canceled"
+				summary = "本轮已取消"
+				return summary, err
+			}
+		}
 
 		// 本轮已有工具被权限拒绝：短路所有后续工具调用，
 		// 防止 LLM 改用其它工具（如 send_group_msg）补发"已执行"的假消息
-		if sc != nil && sc.PermDenied != "" {
+		if sc != nil && sc.permissionDenied.Load() {
+			status = "denied"
 			log.Info("权限已拒绝，短路后续工具调用", "tool", toolName)
 			return "操作已被系统拒绝，无需继续调用工具。", nil
 		}
@@ -196,12 +268,12 @@ func (m *JuanNiangMiddleware) WrapInvokableToolCall(
 		// 仅管理员工具权限校验：admin_only 开启的工具只允许管理员调用；
 		// 非管理员例外：工具目标是调用者本人（自防御/自处理，如机器人禁言骂它的人）时放行
 		if !isAdminToolCallAllowed(m.h.isToolAdminOnly(toolName), toolName, argsJSON, msgUserID(ctx), msgAdmins(ctx)) {
-			permMsg := "该操作仅限管理员执行，已被系统拒绝，未执行任何操作。请如实告知用户没有权限。"
+			status = "denied"
 			if sc != nil {
-				sc.PermDenied = permMsg
+				sc.permissionDenied.Store(true)
 			}
 			log.Warn("仅管理员工具被非管理员调用，已拒绝", "tool", toolName, "user_id", msgUserID(ctx))
-			return permMsg, nil
+			return permissionDeniedReply, nil
 		}
 
 		// 更新活跃循环的当前工具（供 Web 监控页展示）
@@ -210,12 +282,26 @@ func (m *JuanNiangMiddleware) WrapInvokableToolCall(
 		}
 
 		// --- 直接执行（所有工具前台同步执行）---
-		result, err := endpoint(ctx, argsJSON, opts...)
+		action := m.h.prepareManagementAction(ctx, sc, toolName, argsJSON, tCtx.CallID)
+		result, err := endpoint(tool.WithSendToolCall(ctx, tCtx.CallID), argsJSON, opts...)
+		if action != nil {
+			action.Status = "succeeded"
+			if err != nil {
+				action.Status = "failed"
+				action.Error = err.Error()
+			}
+			m.h.RecordGroupAction(ctx, *action)
+		}
 		if err != nil {
+			status = "failed"
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				status = "timeout"
+			}
 			log.Error("工具执行失败", "tool", toolName, "err", err)
 			return fmt.Sprintf("工具执行失败: %s", err.Error()), nil
 		}
 
+		summary = result
 		log.Info("工具执行完成", "tool", toolName, "result_len", len(result))
 		return result, nil
 	}
@@ -237,4 +323,26 @@ func msgAdmins(ctx context.Context) []string {
 		return sc.Admins
 	}
 	return nil
+}
+
+// 发送工具的正文只以实际投递回执和证据呈现，避免在来源会话重复保存。
+func toolAuditText(msg *adapter.MessageEvent, name, args, result string) (string, string) {
+	if strings.HasPrefix(name, "send_") || name == "text_to_image" {
+		return "", ""
+	}
+	if msg == nil {
+		return "", ""
+	}
+	var target struct {
+		GroupID tool.FlexInt64 `json:"group_id"`
+		UserID  tool.FlexInt64 `json:"user_id"`
+	}
+	if json.Unmarshal([]byte(args), &target) != nil {
+		return "", ""
+	}
+	if (target.GroupID != 0 && (msg.MessageType != "group" || int64(target.GroupID) != msg.GroupID)) ||
+		(target.UserID != 0 && int64(target.UserID) != msg.UserID) {
+		return "", ""
+	}
+	return args, result
 }

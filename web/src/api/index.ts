@@ -1,4 +1,4 @@
-import client from './client'
+import client, { type ApiResponse } from './client'
 
 // ======== Types ========
 export interface LoginReq { username: string; password: string }
@@ -19,11 +19,10 @@ export interface AddProviderReq { name: string; type: string; endpoint: string; 
 export interface MCPServerResp { id: string; name: string; server_url: string; headers: Record<string, any>; timeout: number; retry_count: number; tool_filter: string[]; auto_reconnect: boolean; is_active: boolean; created_at: string }
 export interface AddMCPServerReq { name: string; server_url: string; headers?: Record<string, any>; timeout?: number; retry_count?: number; tool_filter?: string[]; auto_reconnect?: boolean; is_active: boolean }
 
-export interface ShortTermMemoryResp { id: string; chat_area_id: string; window_size: number; auto_compact: boolean; created_at: string }
-export interface LongTermMemoryResp { id: string; chat_area_id: string; hot_area_size: number; hot_memory_ttl: number; gc_interval_days: number; created_at: string }
 
-export interface PromptResp { id: string; name: string; content: string; type: string; is_active: boolean; is_system: boolean; created_at: string }
+export interface PromptResp { id: string; name: string; content: string; type: string; is_active: boolean; is_system: boolean; created_at: string; updated_at: string; source: string }
 export interface AddPromptReq { name: string; content: string; type: string; is_active: boolean }
+export interface PromptPreviewResp { version: string; hash: string; bytes: number; runes: number; estimated_tokens: number; warnings: string[]; content: string }
 
 export interface SessionResp { id: string; chat_area_id: string; model: string; token_usage: number; meta_data: Record<string, any>; created_at: string }
 
@@ -39,7 +38,7 @@ export interface AddACLRuleReq { chat_area_id: string; scope: string; permission
 
 export interface ChatAreaResp { id: string; area_type: string; target_id: number; created_at: string }
 
-export interface ChatRecordResp { id: number; chat_area_id: string; user_id: number; role: string; content: string; token_count: number; tool_calls: any; created_at: string }
+export interface ChatRecordResp { id: number; chat_area_id: string; user_id: number; role: string; content: string; token_count: number; tool_calls: any; source: string; source_ref?: string; metadata?: Record<string, any>; created_at: string; forgotten_at?: string }
 export interface ChatRecordListResp { total: number; list: ChatRecordResp[] }
 
 export interface OverviewResp { chat_area_count: number; mcp_count: number; adapter_count: number; plugin_count: number; provider_count: number; skill_count: number; session_count: number; total_token_usage: number; cpu_count: number; goroutine_num: number; mem_alloc_bytes: number; mem_sys_bytes: number; mem_heap_inuse_bytes: number; go_version: string; t2i_active: boolean; t2i_healthy: boolean; sandbox_active: boolean; sandbox_healthy: boolean; rag_active: boolean; rag_healthy: boolean }
@@ -102,17 +101,63 @@ export const mcpApi = {
 }
 
 // ======== Memory ========
-export const memoryApi = {
-  getShortTerm: (chatAreaID: string) => client.get(`/memory/${chatAreaID}/short-term`),
-  updateShortTerm: (chatAreaID: string, data: { window_size: number; auto_compact: boolean }) => client.put(`/memory/${chatAreaID}/short-term`, data),
-  getLongTerm: (chatAreaID: string) => client.get(`/memory/${chatAreaID}/long-term`),
-  updateLongTerm: (chatAreaID: string, data: { hot_area_size: number; hot_memory_ttl: number; gc_interval_days?: number }) => client.put(`/memory/${chatAreaID}/long-term`, data),
-  syncRAG: () => client.post('/memory/sync-rag'),
+export interface MemoryV2Item {
+  id: string; scope: string; chat_area_id?: string; subject_user_id?: number; kind: string
+  fact_key?: string; content: string; status: string; confidence: number; importance: number
+  layer: 'short' | 'long'; version: number; supersedes_id?: string
+  plugin_ppid?: string; plugin_execution_id?: string; expires_at?: string; created_at: string
+  strength: number; effective_strength: number; decay_days: number; protection: number
+  reinforcement_count: number; pinned_at?: string; dormant_at?: string; grace_expires_at?: string
+  effective_status?: string
+}
+export interface MemoryV2Policy {
+  id?: string; scope_key?: string; chat_area_id?: string; working_ttl_seconds: number
+  working_window: number; formation_threshold: number; idle_formation_seconds: number
+  short_decay_days: number; long_decay_days: number; protection_line: number
+  dormant_threshold: number; dormant_grace_days: number
+  plugin_output: 'working' | 'none'; plugin_long_term: 'explicit' | 'extract'; enabled: boolean
+}
+export interface PersonaV2Item { id?: string; layer: 'learned_style' | 'autobiographical'; content: string; status: string; confidence: number; source?: string; created_at?: string; updated_at?: string }
+export interface PluginMemoryV2Policy { id?: string; plugin_ppid: string; output: 'working' | 'none'; long_term: 'explicit' | 'extract' }
+
+export interface PluginMemoryCatalogItem {
+ plugin_ppid: string; name: string; description: string; version: string; installed: boolean; is_active: boolean
+ manifest: { output: string; long_term: string }; override?: PluginMemoryV2Policy
+ current: { output: string; long_term: string }; policy_source: string
+}
+
+export const memoryV2Api = {
+  status: () => client.get('/memory-v2/status'),
+  list: (params?: Record<string, any>) => client.get('/memory-v2/items', { params }),
+  add: (data: Partial<MemoryV2Item>) => client.post('/memory-v2/items', data),
+  sources: (id: string) => client.get(`/memory-v2/items/${id}/sources`),
+  disable: (id: string) => client.delete(`/memory-v2/items/${id}`),
+  pin: (id: string, pinned: boolean) => client.post(`/memory-v2/items/${id}/pin`, { pinned }),
+  correct: (id: string, content: string) => client.post(`/memory-v2/items/${id}/correct`, { content }),
+  listUser: (userID: number, chatAreaID: string) => client.get(`/memory-v2/users/${userID}/items`, { params: { chat_area_id: chatAreaID } }),
+  forgetEvidence: (recordID: number, reason = '') => client.post(`/memory-v2/evidence/chat-records/${recordID}/forget`, null, { params: { reason } }),
+  getPolicy: (chatAreaID: string) => client.get(`/memory-v2/policies/${chatAreaID || '_global'}`),
+  savePolicy: (chatAreaID: string, data: MemoryV2Policy) => client.put(`/memory-v2/policies/${chatAreaID || '_global'}`, data),
+  getPersona: (id: string) => client.get(`/memory-v2/persona/${id}`),
+  updatePersona: (id: string, data: Partial<PersonaV2Item>) => client.put(`/memory-v2/persona/${id}`, data),
+  togglePersona: (id: string, is_active: boolean) => client.put(`/memory-v2/persona/${id}/toggle`, { is_active }),
+  deletePersona: (id: string) => client.delete(`/memory-v2/persona/${id}`),
+  pluginCatalog: () => client.get<import('./client').ApiResponse<PluginMemoryCatalogItem[]>>('/memory-v2/plugin-policies/catalog'),
+  listPersona: () => client.get('/memory-v2/persona'),
+  savePersona: (data: PersonaV2Item) => client.post('/memory-v2/persona', data),
+  pluginExecutions: (params?: Record<string, any>) => client.get('/memory-v2/plugin-executions', { params }),
+  listPluginPolicies: () => client.get('/memory-v2/plugin-policies'),
+  savePluginPolicy: (ppid: string, data: PluginMemoryV2Policy) => client.put(`/memory-v2/plugin-policies/${encodeURIComponent(ppid)}`, data),
+  forget: (chatAreaID: string) => client.post(`/memory-v2/chat-areas/${chatAreaID}/forget`),
+  rebuild: (chatAreaID: string) => client.post(`/memory-v2/chat-areas/${chatAreaID}/rebuild-namespace`),
+  outbox: (params?: { status?: string; limit?: number }) => client.get('/memory-v2/outbox', { params }),
+  retryOutbox: (id: string) => client.post(`/memory-v2/outbox/${id}/retry`),
 }
 
 // ======== Prompts ========
 export const promptApi = {
   list: () => client.get('/prompts'),
+  preview: () => client.get('/prompts/preview'),
   create: (data: AddPromptReq) => client.post('/prompts', data),
   update: (id: string, data: AddPromptReq) => client.put(`/prompts/${id}`, data),
   delete: (id: string) => client.delete(`/prompts/${id}`),
@@ -259,6 +304,7 @@ export const logApi = {
 
 // ======== Agent 活跃循环 ========
 export interface AgentLoopResp {
+  entry?: string
   id: string
   chat_area_id: string
   message_type: string
@@ -506,6 +552,57 @@ export interface GroupMgrConfigResp {
   llm_high_risk_prompt: string
 }
 
+export interface GroupActivityConfig {
+  enabled: boolean
+  idle_minutes: number
+  quiet_enabled: boolean
+  quiet_start: string
+  quiet_end: string
+  excluded_groups: number[]
+  extra_prompt: string
+  updated_at?: string
+}
+export interface GroupActivityState {
+  group_id: number
+  chat_area_id: string
+  group_name: string
+  observed_from: string
+  last_member_at?: string
+  present: boolean
+  status: string
+}
+export interface GroupActivityRecord {
+  last_member_at?: string
+  message_id?: number
+  audit?: { events: Array<{ id?: string; kind: string; name?: string; status?: string; content?: string; result?: string; forgotten?: boolean; redacted?: boolean; created_at?: string }> }
+  id: string
+  group_id: number
+  chat_area_id: string
+  group_name: string
+  status: string
+  started_at: string
+  finished_at?: string
+  interaction_id?: string
+  content?: string
+  forgotten: boolean
+  token_count: number
+  error?: string
+}
+export interface GroupManagementAction {
+  id: string
+  group_id: number
+  user_id: number
+  message_id?: number
+  duration?: number
+  kind: string
+  source: string
+  interaction_id?: string
+  status: string
+  error?: string
+  summary: string
+  created_at: string
+}
+
 export interface UpdateGroupMgrConfigReq {
   enabled: boolean
   llm_review: boolean
@@ -622,6 +719,12 @@ export const groupMgrApi = {
   syncAdminsFromAdapter: () => client.post('/group-mgr/admins/sync-from-adapter'),
   stats: (group_id: number) => client.get('/group-mgr/stats', { params: { group_id } }),
   test: (text: string) => client.post('/group-mgr/test', { text }),
+  activityConfig: () => client.get<ApiResponse<GroupActivityConfig>>('/group-mgr/activity/config'),
+  saveActivityConfig: (data: GroupActivityConfig) => client.put<ApiResponse<GroupActivityConfig>>('/group-mgr/activity/config', data),
+  activityGroups: () => client.get<ApiResponse<GroupActivityState[]>>('/group-mgr/activity/groups'),
+  activityRecords: (params?: { group_id?: number; status?: string; from?: string; through?: string; limit?: number; offset?: number }) => client.get<ApiResponse<{ total: number; list: GroupActivityRecord[] }>>('/group-mgr/activity/records', { params }),
+  activityRecord: (id: string) => client.get<ApiResponse<GroupActivityRecord>>(`/group-mgr/activity/records/${id}`),
+  managementActions: (params?: { group_id?: number; user_id?: number }) => client.get<ApiResponse<GroupManagementAction[]>>('/group-mgr/activity/actions', { params }),
   // ----- 加群审核（AI 攒批审核） -----
   joinReviewRequests: () => client.get('/group-mgr/join-review/requests'),
   reviewJoinRequest: (id: number, approve: boolean, reason?: string) =>

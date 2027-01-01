@@ -71,5 +71,8 @@ html[data-theme='light'] { background: #f5f6fa; }
   background-clip: content-box;
 }
 
-/* 统一 focus 交互清除 */
-* { outline: none; }
+/* Vuetify fields keep their own focus outline. */
+:where(button, a, [role='button'], [role='tab'], [tabindex]):focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: -2px;
+}

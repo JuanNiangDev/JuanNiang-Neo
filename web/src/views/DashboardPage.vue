@@ -1,75 +1,21 @@
 <template>
   <div>
     <div class="page-header">
-      <div class="page-title">仪表盘</div>
-      <div class="page-subtitle">系统运行状态与资源概览</div>
+      <h1 class="page-title">仪表盘</h1>
+      <v-btn prepend-icon="mdi-refresh" variant="tonal" color="primary" :loading="refreshing" @click="refreshDashboard">
+        刷新数据
+      </v-btn>
     </div>
 
-    <v-skeleton-loader v-if="loading" type="table-row@8" />
+    <v-alert v-if="overviewError" type="error" variant="tonal" class="mb-4" role="alert">
+      {{ overviewError }}
+    </v-alert>
+    <v-skeleton-loader v-if="refreshing && !overview && !overviewError" type="table-row@5" />
 
-    <template v-else>
-      <!-- Stat Cards Row 1 -->
-      <v-row dense>
-        <v-col v-for="card in topStats" :key="card.label" cols="12" sm="6" md="3">
-          <v-card class="stat-card pa-4" color="surface">
-            <div class="d-flex align-center justify-space-between">
-              <div>
-                <div class="text-caption text-medium-emphasis">{{ card.label }}</div>
-                <div class="text-h4 font-weight-bold mt-1">{{ card.value }}</div>
-              </div>
-              <div class="stat-icon" :class="card.color">
-                <v-icon size="24">{{ card.icon }}</v-icon>
-              </div>
-            </div>
-            <div class="text-caption text-medium-emphasis mt-2">{{ card.subtitle }}</div>
-          </v-card>
-        </v-col>
-      </v-row>
-
-      <!-- Stat Cards Row 2 -->
-      <v-row dense class="mt-3">
-        <v-col v-for="card in bottomStats" :key="card.label" cols="12" sm="6" md="3">
-          <v-card class="stat-card pa-4" color="surface">
-            <div class="d-flex align-center justify-space-between">
-              <div>
-                <div class="text-caption text-medium-emphasis">{{ card.label }}</div>
-                <div class="text-h4 font-weight-bold mt-1">{{ card.value }}</div>
-              </div>
-              <div class="stat-icon" :class="card.color">
-                <v-icon size="24">{{ card.icon }}</v-icon>
-              </div>
-            </div>
-          </v-card>
-        </v-col>
-      </v-row>
-
-      <!-- Token 用量折线图 -->
-      <v-row class="mt-3">
-        <v-col cols="12">
-          <v-card rounded="lg" elevation="1" color="surface">
-            <v-card-item>
-              <template #title>
-                <div class="d-flex align-center justify-space-between">
-                  <span class="text-h6 font-weight-bold">Token 用量趋势</span>
-                  <v-btn-toggle v-model="tokenDays" density="compact" variant="tonal" color="primary" @update:model-value="fetchTokenUsage">
-                    <v-btn value="7" size="small">近7天</v-btn>
-                    <v-btn value="15" size="small">近15天</v-btn>
-                    <v-btn value="30" size="small">近30天</v-btn>
-                  </v-btn-toggle>
-                </div>
-              </template>
-            </v-card-item>
-            <v-card-text>
-              <div ref="chartEl" class="token-chart" />
-            </v-card-text>
-          </v-card>
-        </v-col>
-      </v-row>
-
-      <!-- System & Services -->
-      <v-row class="mt-3">
-        <v-col cols="12" md="6" class="d-flex">
-          <v-card rounded="lg" elevation="1" color="surface" class="flex-grow-1 h-100 d-flex flex-column">
+    <template v-if="overview">
+      <v-row class="mb-5">
+        <v-col cols="12" lg="6" class="d-flex">
+          <v-card rounded="lg" elevation="1" color="surface" class="flex-grow-1 d-flex flex-column">
             <v-card-item>
               <template #title>
                 <div class="d-flex align-center justify-space-between">
@@ -79,10 +25,10 @@
               </template>
             </v-card-item>
             <v-card-text class="flex-grow-1 d-flex align-center">
-              <div class="d-flex align-center flex-grow-1" style="gap: 28px">
+              <div class="resource-grid flex-grow-1">
                 <!-- 左：Goroutine 仪表盘 -->
                 <div class="goroutine-box">
-                  <div ref="goroutineGaugeEl" class="goroutine-gauge-chart" />
+                  <div ref="goroutineGaugeEl" class="goroutine-gauge-chart" role="img" :aria-label="`Goroutines：${goroutines}`" />
                   <div class="goroutine-label">Goroutines</div>
                 </div>
 
@@ -93,21 +39,21 @@
                       <span>内存使用</span>
                       <span class="progress-val">{{ heapMB }} MB</span>
                     </div>
-                    <v-progress-linear :model-value="heapPct" height="8" rounded color="#818cf8" :bg-color="trackColor" />
+                    <v-progress-linear :model-value="heapPct" height="8" rounded color="primary" :bg-color="trackColor" />
                   </div>
                   <div class="progress-item">
                     <div class="progress-head">
                       <span>内存分配</span>
                       <span class="progress-val">{{ allocMB }} MB</span>
                     </div>
-                    <v-progress-linear :model-value="allocPct" height="8" rounded color="#34d399" :bg-color="trackColor" />
+                    <v-progress-linear :model-value="allocPct" height="8" rounded color="accent" :bg-color="trackColor" />
                   </div>
                   <div class="progress-item">
                     <div class="progress-head">
                       <span>CPU 核数</span>
                       <span class="progress-val">{{ cpuCount }} 核</span>
                     </div>
-                    <v-progress-linear :model-value="cpuPct" height="8" rounded color="#60a5fa" :bg-color="trackColor" />
+                    <v-progress-linear :model-value="cpuPct" height="8" rounded color="info" :bg-color="trackColor" />
                   </div>
                 </div>
               </div>
@@ -115,7 +61,7 @@
           </v-card>
         </v-col>
 
-        <v-col cols="12" md="6" class="d-flex">
+        <v-col cols="12" lg="6" class="d-flex">
           <v-card rounded="lg" elevation="1" color="surface" class="flex-grow-1">
             <v-card-item><template #title><span class="text-h6 font-weight-bold">服务状态</span></template></v-card-item>
             <v-card-text class="pa-0">
@@ -134,12 +80,12 @@
                       Adapter
                     </td>
                     <td>
-                      <v-chip :color="adapterRunning ? 'success' : 'warning'" size="x-small" variant="tonal">
-                        {{ adapterRunning ? 'Running' : 'Stopped' }}
+                      <v-chip :color="adapterRunning ? 'success' : adapterStatus ? 'warning' : 'secondary'" size="x-small" variant="tonal">
+                        {{ adapterRunning ? '运行中' : adapterStatus ? '已停止' : '状态未知' }}
                       </v-chip>
                     </td>
                     <td class="text-caption text-medium-emphasis">
-                      {{ adapterRunning && adapterStatus.conn_count ? adapterStatus.conn_count + ' 连接' : '-' }}
+                      {{ adapterStatus?.running ? adapterStatus.conn_count + ' 个连接' : '—' }}
                     </td>
                   </tr>
                   <tr>
@@ -149,12 +95,12 @@
                     </td>
                     <td>
                       <v-chip :color="overview?.t2i_active ? 'success' : 'grey'" size="x-small" variant="tonal">
-                        {{ overview?.t2i_active ? 'Loaded' : 'Not Loaded' }}
+                        {{ overview?.t2i_active ? '已加载' : '未加载' }}
                       </v-chip>
                     </td>
                     <td>
-                      <v-chip :color="overview?.t2i_healthy ? 'success' : 'error'" size="x-small" variant="tonal">
-                        {{ overview?.t2i_healthy ? 'Healthy' : 'Unhealthy' }}
+                      <v-chip v-if="overview?.t2i_active" :color="overview?.t2i_healthy ? 'success' : 'error'" size="x-small" variant="tonal">
+                        {{ overview?.t2i_healthy ? '正常' : '异常' }}
                       </v-chip>
                     </td>
                   </tr>
@@ -165,12 +111,12 @@
                     </td>
                     <td>
                       <v-chip :color="overview?.sandbox_active ? 'success' : 'grey'" size="x-small" variant="tonal">
-                        {{ overview?.sandbox_active ? 'Loaded' : 'Not Loaded' }}
+                        {{ overview?.sandbox_active ? '已加载' : '未加载' }}
                       </v-chip>
                     </td>
                     <td>
-                      <v-chip :color="overview?.sandbox_healthy ? 'success' : 'error'" size="x-small" variant="tonal">
-                        {{ overview?.sandbox_healthy ? 'Healthy' : 'Unhealthy' }}
+                      <v-chip v-if="overview?.sandbox_active" :color="overview?.sandbox_healthy ? 'success' : 'error'" size="x-small" variant="tonal">
+                        {{ overview?.sandbox_healthy ? '正常' : '异常' }}
                       </v-chip>
                     </td>
                   </tr>
@@ -181,12 +127,12 @@
                     </td>
                     <td>
                       <v-chip :color="overview?.rag_active ? 'success' : 'grey'" size="x-small" variant="tonal">
-                        {{ overview?.rag_active ? 'Loaded' : 'Not Loaded' }}
+                        {{ overview?.rag_active ? '已加载' : '未加载' }}
                       </v-chip>
                     </td>
                     <td>
-                      <v-chip :color="overview?.rag_healthy ? 'success' : 'error'" size="x-small" variant="tonal">
-                        {{ overview?.rag_healthy ? 'Healthy' : 'Unhealthy' }}
+                      <v-chip v-if="overview?.rag_active" :color="overview?.rag_healthy ? 'success' : 'error'" size="x-small" variant="tonal">
+                        {{ overview?.rag_healthy ? '正常' : '异常' }}
                       </v-chip>
                     </td>
                   </tr>
@@ -196,7 +142,7 @@
                       API Server
                     </td>
                     <td>
-                      <v-chip color="success" size="x-small" variant="tonal">Running</v-chip>
+                      <v-chip color="success" size="x-small" variant="tonal">运行中</v-chip>
                     </td>
                     <td class="text-caption text-medium-emphasis">-</td>
                   </tr>
@@ -206,37 +152,65 @@
           </v-card>
         </v-col>
       </v-row>
+      <h2 class="text-h6 mb-2">关键指标</h2>
+      <div class="metrics-grid mb-5">
+        <v-card v-for="card in stats" :key="card.label" class="stat-card metric pa-3" color="surface">
+          <div>
+            <div class="text-caption text-medium-emphasis">{{ card.label }}</div>
+            <div class="metric-value">{{ card.value }}</div>
+          </div>
+          <div class="stat-icon"><v-icon :icon="card.icon" size="20" /></div>
+        </v-card>
+      </div>
     </template>
+
+    <v-card rounded="lg" elevation="1" color="surface">
+      <v-card-text>
+        <div class="d-flex align-center justify-space-between flex-wrap ga-3 mb-2">
+          <h2 class="text-h6">Token 用量趋势</h2>
+          <v-btn-toggle v-model="tokenDays" mandatory density="compact" variant="outlined" color="primary" aria-label="Token 统计范围">
+            <v-btn :value="7" size="small">近 7 天</v-btn>
+            <v-btn :value="15" size="small">近 15 天</v-btn>
+            <v-btn :value="30" size="small">近 30 天</v-btn>
+          </v-btn-toggle>
+        </div>
+        <div class="token-chart-region" :aria-busy="tokenLoading">
+          <v-progress-linear v-if="tokenLoading" indeterminate aria-label="加载 Token 用量" />
+          <v-alert v-else-if="tokenError" type="error" variant="tonal">{{ tokenError }}</v-alert>
+          <div v-else-if="!tokenData.length" class="text-medium-emphasis py-6">暂无 Token 用量</div>
+          <div v-if="tokenData.length" ref="chartEl" class="token-chart" role="img" aria-label="Token 用量趋势折线图" />
+        </div>
+      </v-card-text>
+    </v-card>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { init, use, type EChartsType } from 'echarts/core'
 import { LineChart, GaugeChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { useTheme } from 'vuetify'
 import { overviewApi, adapterApi, type OverviewResp, type AdapterStatus, type DailyTokenUsageResp } from '@/api'
-import { useToastStore } from '@/stores/toast'
 
 use([LineChart, GaugeChart, GridComponent, TooltipComponent, CanvasRenderer])
 
-const toastStore = useToastStore()
 const theme = useTheme()
-const loading = ref(true)
+const refreshing = ref(false)
+const overviewError = ref('')
 const overview = ref<OverviewResp | null>(null)
-const adapterRunning = ref(false)
-const adapterStatus = ref<AdapterStatus>({ running: false, listen_addr: '', self_id: 0, conn_count: 0, conn_ids: [], conns: [] })
-
-// Token 用量折线图
-const tokenDays = ref('7')
-const chartEl = ref<HTMLDivElement | null>(null)
-let chart: EChartsType | null = null
-
-// 系统资源：Goroutine 仪表盘
-const goroutineGaugeEl = ref<HTMLDivElement | null>(null)
-let goroutineGaugeChart: EChartsType | null = null
+const adapterStatus = ref<AdapterStatus | null>(null)
+const adapterRunning = computed(() => adapterStatus.value?.running === true)
+const tokenDays = ref(7)
+const tokenLoading = ref(false)
+const tokenError = ref('')
+const tokenData = ref<DailyTokenUsageResp[]>([])
+const chartEl = ref<HTMLDivElement>()
+const goroutineGaugeEl = ref<HTMLDivElement>()
+let tokenRequest = 0
+let chart: EChartsType | undefined
+let goroutineGaugeChart: EChartsType | undefined
 
 // ===== 主题感知的图表色 =====
 // 从 Vuetify 当前主题的 token 取色，深浅切换时图表随之更新（ECharts 无法直接用 CSS var）
@@ -256,21 +230,10 @@ function inkColor(alpha: number): string {
   return `rgba(${surfaceRgb()}, ${alpha})`
 }
 function tokenColor(name: string): string {
-  return theme.global.current.value.colors[name] ?? '#6366f1'
+  return theme.global.current.value.colors[name] ?? theme.global.current.value.colors.primary
 }
 // 进度条轨道色：随主题在浅底/深底上都可辨
 const trackColor = computed(() => `rgba(${surfaceRgb()}, 0.12)`)
-
-const lastTokenData = ref<DailyTokenUsageResp[]>([])
-
-// 主题切换后重绘两张图
-watch(
-  () => theme.global.name.value,
-  () => {
-    if (lastTokenData.value.length) renderTokenChart(lastTokenData.value)
-    if (goroutineGaugeEl.value) renderGauges()
-  },
-)
 
 // 系统资源进度条数据（内存使用显示数值，非百分比）
 const heapMB = computed(() => Math.round((overview.value?.mem_heap_inuse_bytes ?? 0) / 1048576))
@@ -287,16 +250,23 @@ const allocPct = computed(() => Math.min(100, Math.round((allocMB.value / maxMem
 const cpuPct = computed(() => Math.min(100, Math.round((cpuCount.value / maxCpu.value) * 100)))
 
 async function fetchTokenUsage() {
+  const request = ++tokenRequest
+  tokenLoading.value = true
+  tokenError.value = ''
+  tokenData.value = []
   try {
-    const res = await overviewApi.dailyTokenUsage(Number(tokenDays.value))
-    renderTokenChart((res.data.data ?? []) as DailyTokenUsageResp[])
-  } catch { toastStore.error('获取 Token 用量失败') }
+    const res = await overviewApi.dailyTokenUsage(tokenDays.value)
+    if (request === tokenRequest) tokenData.value = res.data.data ?? []
+  } catch {
+    if (request === tokenRequest) tokenError.value = '加载 Token 用量失败'
+  } finally {
+    if (request === tokenRequest) tokenLoading.value = false
+  }
 }
 
-function renderTokenChart(list: DailyTokenUsageResp[]) {
-  if (!chartEl.value) return
-  if (!chart) chart = init(chartEl.value)
-  lastTokenData.value = list
+function renderTokenChart() {
+  if (!chart) return
+  const list = tokenData.value
   const primary = tokenColor('primary')
   chart.setOption({
     grid: { left: 16, right: 16, top: 36, bottom: 8, containLabel: true },
@@ -327,39 +297,37 @@ function renderTokenChart(list: DailyTokenUsageResp[]) {
   })
 }
 
-const topStats = computed(() => [
-  { label: 'Chat Areas', value: overview.value?.chat_area_count ?? 0, subtitle: '活跃聊天区域', icon: 'mdi-forum', color: 'pink' },
-  { label: 'Providers', value: overview.value?.provider_count ?? 0, subtitle: 'LLM 提供商', icon: 'mdi-brain', color: 'blue' },
-  { label: 'Sessions', value: overview.value?.session_count ?? 0, subtitle: '活跃会话', icon: 'mdi-chat-processing', color: 'green' },
-  { label: 'Token 用量', value: formatNumber(overview.value?.total_token_usage ?? 0), subtitle: '累计 Token 消耗', icon: 'mdi-chart-line', color: 'orange' },
+const stats = computed(() => [
+  { label: '聊天区域', value: overview.value?.chat_area_count ?? 0, icon: 'mdi-forum-outline' },
+  { label: '模型服务', value: overview.value?.provider_count ?? 0, icon: 'mdi-brain' },
+  { label: '会话', value: overview.value?.session_count ?? 0, icon: 'mdi-chat-outline' },
+  { label: '累计 Token', value: formatNumber(overview.value?.total_token_usage ?? 0), icon: 'mdi-chart-line' },
+  { label: 'MCP 服务', value: overview.value?.mcp_count ?? 0, icon: 'mdi-server-network' },
+  { label: '技能', value: overview.value?.skill_count ?? 0, icon: 'mdi-lightning-bolt-outline' },
+  { label: '插件', value: overview.value?.plugin_count ?? 0, icon: 'mdi-puzzle-outline' },
 ])
 
-const bottomStats = computed(() => [
-  { label: 'MCP 服务', value: overview.value?.mcp_count ?? 0, icon: 'mdi-server-network', color: 'purple' },
-  { label: 'Skills', value: overview.value?.skill_count ?? 0, icon: 'mdi-lightning-bolt', color: 'teal' },
-  { label: 'Plugins', value: overview.value?.plugin_count ?? 0, icon: 'mdi-puzzle', color: 'pink' },
-  { label: 'Adapter', value: adapterRunning.value ? 'Running' : 'Stopped', icon: 'mdi-connection', color: adapterRunning.value ? 'green' : 'orange' as any },
-])
+async function loadOverview() {
+  overviewError.value = ''
+  const [summary, adapter] = await Promise.allSettled([overviewApi.get(), adapterApi.getStatus()])
+  if (summary.status === 'fulfilled') overview.value = summary.value.data.data
+  else overviewError.value = '加载运行概览失败'
+  adapterStatus.value = adapter.status === 'fulfilled' ? adapter.value.data.data : null
+}
 
-async function fetchAll() {
-  loading.value = true
+async function refreshDashboard() {
+  if (refreshing.value) return
+  refreshing.value = true
   try {
-    const [ov, ad] = await Promise.all([
-      overviewApi.get(),
-      adapterApi.getStatus().catch(() => null),
-    ])
-    overview.value = ov.data.data
-    if (ad?.data?.data) {
-      adapterStatus.value = ad.data.data
-      adapterRunning.value = ad.data.data.running
-    }
-  } catch { toastStore.error('获取数据失败') } finally { loading.value = false }
+    await Promise.all([loadOverview(), fetchTokenUsage()])
+  } finally {
+    refreshing.value = false
+  }
 }
 
 // Goroutine 环形仪表盘
 function renderGauges() {
-  if (!goroutineGaugeEl.value) return
-  if (!goroutineGaugeChart) goroutineGaugeChart = init(goroutineGaugeEl.value)
+  if (!goroutineGaugeChart) return
 
   const value = goroutines.value
   const max = maxGoroutines.value
@@ -374,7 +342,7 @@ function renderGauges() {
       min: 0,
       max,
       axisLine: { lineStyle: { width: 10, color: [[1, inkColor(0.08)]] } },
-      progress: { show: true, width: 10, itemStyle: { color: tokenColor('stat-orange') } },
+      progress: { show: true, width: 10, itemStyle: { color: tokenColor('primary') } },
       pointer: { show: false },
       axisTick: { show: false },
       splitLine: { show: false },
@@ -391,35 +359,83 @@ function renderGauges() {
   })
 }
 
-async function onGlobalRefresh() {
-  await fetchAll()
-  // 需在 loading 置 false（DOM 已渲染出仪表盘容器）后再绘制
-  await nextTick()
-  renderGauges()
-  await fetchTokenUsage()
+function formatNumber(value: number) {
+  return Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(value)
 }
 
-function formatNumber(n: number) { return n >= 1_000_000 ? (n / 1_000_000).toFixed(1) + 'M' : n >= 1_000 ? (n / 1_000).toFixed(1) + 'K' : String(n) }
+watch(chartEl, (element, _, onCleanup) => {
+  if (!element) return
+  const instance = init(element)
+  chart = instance
+  const observer = new ResizeObserver(() => instance.resize())
+  observer.observe(element)
+  renderTokenChart()
+  onCleanup(() => {
+    observer.disconnect()
+    instance.dispose()
+    chart = undefined
+  })
+}, { flush: 'post' })
 
-onMounted(async () => {
-  await onGlobalRefresh()
-  window.addEventListener('global-refresh', onGlobalRefresh)
-  window.addEventListener('resize', onResize)
-})
+watch(goroutineGaugeEl, (element, _, onCleanup) => {
+  if (!element) return
+  const instance = init(element)
+  goroutineGaugeChart = instance
+  const observer = new ResizeObserver(() => instance.resize())
+  observer.observe(element)
+  renderGauges()
+  onCleanup(() => {
+    observer.disconnect()
+    instance.dispose()
+    goroutineGaugeChart = undefined
+  })
+}, { flush: 'post' })
 
-function onResize() { chart?.resize(); goroutineGaugeChart?.resize() }
-
-onBeforeUnmount(() => {
-  window.removeEventListener('global-refresh', onGlobalRefresh)
-  window.removeEventListener('resize', onResize)
-  chart?.dispose()
-  chart = null
-  goroutineGaugeChart?.dispose()
-  goroutineGaugeChart = null
-})
+watch(tokenDays, fetchTokenUsage)
+watch([tokenData, theme.global.name], renderTokenChart, { flush: 'post' })
+watch([goroutines, theme.global.name], renderGauges, { flush: 'post' })
+onMounted(refreshDashboard)
+onBeforeUnmount(() => { tokenRequest++ })
 </script>
 
 <style scoped>
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+  gap: 8px;
+}
+
+.metric {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.metric-value {
+  font-size: clamp(1.2rem, 3vw, 1.75rem);
+  font-weight: 700;
+}
+
+.metric .stat-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+}
+
+.resource-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 18px;
+}
+
+@media (max-width: 440px) {
+  .resource-grid { grid-template-columns: 1fr; }
+  .goroutine-box { justify-self: center; }
+}
+
+.token-chart-region { min-height: 300px; }
 .token-chart {
   width: 100%;
   height: 300px;

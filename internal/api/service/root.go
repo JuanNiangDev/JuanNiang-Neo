@@ -17,16 +17,18 @@ import (
 	"JuanNiang-Neo/internal/agent/groupmgr"
 	"JuanNiang-Neo/internal/agent/joinreview"
 	"JuanNiang-Neo/internal/agent/mcp"
-	"JuanNiang-Neo/internal/agent/memory"
 	"JuanNiang-Neo/internal/agent/prompt"
 	"JuanNiang-Neo/internal/agent/provider"
 	"JuanNiang-Neo/internal/agent/session"
 	"JuanNiang-Neo/internal/agent/skill"
 	"JuanNiang-Neo/internal/agent/tool"
+	"JuanNiang-Neo/internal/chatarea"
 	"JuanNiang-Neo/internal/core/acl"
 	"JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/imgstore"
+	"JuanNiang-Neo/internal/groupactivity"
 	"JuanNiang-Neo/internal/logging"
+	memoryv2 "JuanNiang-Neo/internal/memory"
 	"JuanNiang-Neo/internal/pluggin"
 )
 
@@ -37,7 +39,9 @@ type Service struct {
 	PluginEngine   *pluggin.PluginEngine
 	ProviderGroup  *provider.ProviderGroup
 	MCPGroup       *mcp.MCPGroup
-	MemoryGroup    *memory.MemoryGroup
+	MemoryV2       *memoryv2.Runtime
+	GroupActivity  *groupactivity.Service
+	ChatAreas      *chatarea.Service
 	SessionMgr     *session.SessionManager
 	ToolRegistry   *tool.ToolRegistry
 	SkillEngine    *skill.SkillEngine

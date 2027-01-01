@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	crand "crypto/rand"
+	"database/sql"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
@@ -20,12 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"database/sql"
-
-	"JuanNiang-Neo/internal/adapter"
-	"JuanNiang-Neo/internal/agent/provider"
-	"JuanNiang-Neo/internal/metrics"
-
 	"github.com/google/uuid"
 	lua "github.com/yuin/gopher-lua"
 	"gopkg.in/yaml.v3"
@@ -34,9 +29,12 @@ import (
 	ragcaller "JuanNiang-Neo/infrastructure/rag/handler"
 	sandboxcaller "JuanNiang-Neo/infrastructure/sandbox/handler"
 	t2icaller "JuanNiang-Neo/infrastructure/t2i/handler"
+	"JuanNiang-Neo/internal/adapter"
+	"JuanNiang-Neo/internal/agent/provider"
 	"JuanNiang-Neo/internal/core/cache"
 	"JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/core/ragtag"
+	"JuanNiang-Neo/internal/metrics"
 )
 
 // ---------- 清单 ----------
@@ -44,13 +42,14 @@ import (
 type Manifest struct {
 	// PPID 插件持久化唯一标识（UUID），用于跨目录重命名/迁移时稳定识别插件。
 	// 为空时由 Load 自动生成并写回 pluggin.yaml。
-	PPID        string   `yaml:"ppid"`
-	Name        string   `yaml:"name"`
-	Version     string   `yaml:"version"`
-	Author      string   `yaml:"author"`
-	Description string   `yaml:"description"`
-	Entry       string   `yaml:"entry"`
-	Permissions []string `yaml:"permissions"`
+	PPID        string             `yaml:"ppid"`
+	Name        string             `yaml:"name"`
+	Version     string             `yaml:"version"`
+	Author      string             `yaml:"author"`
+	Description string             `yaml:"description"`
+	Entry       string             `yaml:"entry"`
+	Permissions []string           `yaml:"permissions"`
+	Memory      PluginMemoryConfig `yaml:"memory,omitempty"`
 	// System=true 表示系统内置插件，禁止通过 API 删除或停用。
 	// 这类插件通常随二进制分发，由 PluginEngine 启动时自动写入磁盘并加载。
 	System bool `yaml:"system"`
@@ -76,6 +75,8 @@ type LoadedPlugin struct {
 	// compact_memory 在 Lua 中读取。异步任务触发时快照事件、回调前恢复——
 	// 事件 A 触发的回调即使在其他事件派发后仍读到 A 的会话数据。
 	currentEv EventData
+	// currentExecution 与 currentEv 一起按值快照，异步发送不得在 goroutine 内重新读取。
+	currentExecution PluginExecutionContext
 }
 
 // close 关闭插件 LState。与执行互斥：等待在途回调完成后关闭，
@@ -198,17 +199,19 @@ type ToolInfo struct {
 // ---------- 引擎 ----------
 
 type PluginEngine struct {
-	mu        sync.RWMutex
-	plugins   map[string]*LoadedPlugin
-	basePath  string
-	adapter   SendAdapter
-	db        *gorm.DB
-	cache     *cache.Cache
-	t2i       *t2icaller.Client
-	sandbox   *sandboxcaller.Client
-	dao       *dao.Bundle
-	agentOp   AgentOperator
-	llmAccess LLMAccess
+	mu         sync.RWMutex
+	plugins    map[string]*LoadedPlugin
+	basePath   string
+	adapter    SendAdapter
+	db         *gorm.DB
+	cache      *cache.Cache
+	t2i        *t2icaller.Client
+	sandbox    *sandboxcaller.Client
+	dao        *dao.Bundle
+	agentOp    AgentOperator
+	llmAccess  LLMAccess
+	memorySink PluginMemorySink
+	auditSink  PluginAuditSink
 	// asyncAPIs 异步 API 注册表：kind（如 "chat"）→ 派发规格。xxx_async 类接口
 	// 提交后立即返回 req_id，阻塞操作在独立 goroutine 完成，完成后派发到插件
 	// Lua 入口函数（如 on_chat_response）。注册表集中管理，后续新增
@@ -265,6 +268,7 @@ type asyncTask struct {
 	result     any
 	err        error
 	event      EventData
+	execution  PluginExecutionContext
 }
 
 func NewPluginEngine(basePath string, adapter SendAdapter, db *gorm.DB, c *cache.Cache, t2i *t2icaller.Client, sb *sandboxcaller.Client, d *dao.Bundle, ag AgentOperator, llm LLMAccess) *PluginEngine {
@@ -445,6 +449,13 @@ func (pe *PluginEngine) LoadAll() error {
 		// 读取 manifest 判断 enabled 状态（非系统插件且 enabled=false 则跳过）
 		manifest, _ := pe.readManifest(filepath.Join(pe.basePath, entry.Name()))
 		if manifest != nil && !manifest.Enabled && !manifest.System {
+			// 停用的旧插件也需要稳定 PPID，供策略目录编辑与后续启用复用。
+			if manifest.PPID == "" {
+				manifest.PPID = newPluginUUID()
+				if err := pe.writeManifest(filepath.Join(pe.basePath, entry.Name()), manifest); err != nil {
+					log.Warn("停用插件 PPID 写回失败", "name", entry.Name(), "err", err)
+				}
+			}
 			log.Info("插件已禁用，跳过加载", "name", entry.Name())
 			continue
 		}
@@ -593,6 +604,8 @@ func (pe *PluginEngine) ListMaps() []map[string]any {
 		entry := map[string]any{
 			"id":               name, // 目录名，用于 API 操作 (toggle/delete)
 			"name":             m.Name,
+			"ppid":             m.PPID,
+			"memory":           m.Memory.normalized(),
 			"version":          m.Version,
 			"author":           m.Author,
 			"description":      m.Description,
@@ -631,6 +644,8 @@ func (pe *PluginEngine) ListMaps() []map[string]any {
 			out = append(out, map[string]any{
 				"id":               entry.Name(), // 目录名，用于 API 操作
 				"name":             manifest.Name,
+				"ppid":             manifest.PPID,
+				"memory":           manifest.Memory.normalized(),
 				"version":          manifest.Version,
 				"author":           manifest.Author,
 				"description":      manifest.Description,
@@ -700,34 +715,35 @@ func (pe *PluginEngine) HasPluginCommand(raw string) bool {
 
 // sendReply 内部辅助：根据 event 的 message_type 回复到对应会话，并通知出站消息钩子。
 // 仅当 PluginEngine 持有 adapter 时有效。
-func (pe *PluginEngine) sendReply(event EventData, content, sourcePlugin string) {
-	if pe.adapter == nil {
-		return
-	}
+func (pe *PluginEngine) sendReply(event EventData, content, sourcePlugin string, execution PluginExecutionContext) {
+	var id, target int64
+	var err error
 	switch event.MessageType {
 	case "private":
-		if id, err := pe.adapter.SendPrivateMsg(event.UserID, content); err == nil && sourcePlugin != "" {
-			pe.emitOutboundAsync(OutboundEvent{
-				SourcePlugin: sourcePlugin,
-				MessageType:  "private",
-				TargetID:     event.UserID,
-				SendKind:     "msg",
-				MessageID:    id,
-				Msg:          content,
-			})
+		target = event.UserID
+		if pe.adapter != nil {
+			id, err = pe.adapter.SendPrivateMsg(target, content)
 		}
 	case "group":
-		if id, err := pe.adapter.SendGroupMsg(event.GroupID, content); err == nil && sourcePlugin != "" {
-			pe.emitOutboundAsync(OutboundEvent{
-				SourcePlugin: sourcePlugin,
-				MessageType:  "group",
-				TargetID:     event.GroupID,
-				SendKind:     "msg",
-				MessageID:    id,
-				Msg:          content,
-			})
+		target = event.GroupID
+		if pe.adapter != nil {
+			id, err = pe.adapter.SendGroupMsg(target, content)
 		}
+	default:
+		return
 	}
+	if sourcePlugin == "" {
+		return
+	}
+	if pe.adapter == nil || err != nil {
+		pe.auditFailedSend(execution, event.MessageType, target, "msg")
+		return
+	}
+	policy, extract := pe.outputPolicy(sourcePlugin, execution.OutputMemory)
+	pe.emitOutboundAsync(OutboundEvent{
+		SourcePlugin: sourcePlugin, MessageType: event.MessageType, TargetID: target, SendKind: "msg", MessageID: id,
+		Msg: content, Execution: execution, Memory: policy, AllowExtract: extract,
+	})
 }
 
 // OnWebhook 触发插件的 on_webhook 回调。
@@ -744,23 +760,32 @@ func (pe *PluginEngine) OnWebhook(event EventData) (consumed bool) {
 			continue
 		}
 		// 设置该插件当前事件（回调内 jn.agent API 读到本事件）
+		prevEv, prevExecution := p.currentEv, p.currentExecution
 		p.currentEv = event
+		p.currentExecution = PluginExecutionContext{}
 		fn := p.State.GetGlobal("on_webhook")
 		if fn.Type() != lua.LTFunction {
+			p.currentEv, p.currentExecution = prevEv, prevExecution
 			p.stateMu.Unlock()
 			continue
 		}
+		execution := pe.beginExecution(p, event, "on_webhook")
+		p.currentExecution = execution
 		table := eventToLuaTable(p.State, event)
 		p.State.Push(fn)
 		p.State.Push(table)
 		if err := p.State.PCall(1, 2, nil); err != nil {
 			log.Error("插件 on_webhook 错误", "plugin", p.Manifest.Name, "err", err)
+			p.currentEv, p.currentExecution = prevEv, prevExecution
 			p.stateMu.Unlock()
+			pe.finishExecution(execution, "failed")
 			continue
 		}
 		consumedRet := p.State.Get(-2)
 		p.State.Pop(2)
+		p.currentEv, p.currentExecution = prevEv, prevExecution
 		p.stateMu.Unlock()
+		pe.finishExecution(execution, "completed")
 		if consumedRet.Type() == lua.LTBool && bool(consumedRet.(lua.LBool)) {
 			return true
 		}
@@ -954,21 +979,42 @@ func currentEventOf(L *lua.LState) EventData {
 // Unload 关闭（Match 与执行之间存在窗口），执行会 panic。
 // 内置命令（Builtin）是纯 Go 闭包，不触碰 LState，直接执行、不依赖插件加载状态。
 func (pe *PluginEngine) execCommand(node *CommandNode, args []string, event EventData) (bool, string, error) {
+	consumed, reply, _, err := pe.execCommandWithExecution(node, args, event)
+	return consumed, reply, err
+}
+
+func (pe *PluginEngine) execCommandWithExecution(node *CommandNode, args []string, event EventData) (bool, string, PluginExecutionContext, error) {
 	if node.Builtin {
-		return node.Handler(args, event)
+		consumed, reply, err := node.Handler(args, event)
+		return consumed, reply, PluginExecutionContext{}, err
 	}
 	p := pe.pluginByName(node.PluginName)
 	if p == nil {
-		return false, "", nil
+		return false, "", PluginExecutionContext{}, nil
 	}
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
 	if p.closed {
-		return false, "", nil
+		return false, "", PluginExecutionContext{}, nil
 	}
 	// 设置该插件当前事件（命令 handler 内 jn.agent API 可读到本事件）
+	prevEv, prevExecution := p.currentEv, p.currentExecution
 	p.currentEv = event
-	return node.Handler(args, event)
+	p.currentExecution = PluginExecutionContext{}
+	defer func() {
+		p.currentEv = prevEv
+		p.currentExecution = prevExecution
+	}()
+	execution := pe.beginExecution(p, event, "command")
+	p.currentExecution = execution
+	consumed, reply, err := node.Handler(args, event)
+	execution = p.currentExecution
+	status := "completed"
+	if err != nil {
+		status = "failed"
+	}
+	pe.finishExecution(execution, status)
+	return consumed, reply, execution, err
 }
 
 func (pe *PluginEngine) Dispatch(ev adapter.Event) DispatchResult {
@@ -1093,10 +1139,11 @@ func (pe *PluginEngine) dispatchMessage(ev adapter.Event) DispatchResult {
 		node, args, hint := pe.commands.Match(pluginEvent.RawMessage)
 		var c bool
 		var reply, cmdPlugin string
+		var cmdExecution PluginExecutionContext
 		var err error
 		switch {
 		case node != nil:
-			c, reply, err = pe.execCommand(node, args, pluginEvent)
+			c, reply, cmdExecution, err = pe.execCommandWithExecution(node, args, pluginEvent)
 			if !node.Builtin {
 				cmdPlugin = node.PluginName
 			}
@@ -1108,7 +1155,7 @@ func (pe *PluginEngine) dispatchMessage(ev adapter.Event) DispatchResult {
 		}
 		if c || reply != "" {
 			if reply != "" {
-				pe.sendReply(pluginEvent, reply, cmdPlugin)
+				pe.sendReply(pluginEvent, reply, cmdPlugin, cmdExecution)
 			}
 			return DispatchResult{Consumed: true, Event: ev}
 		}
@@ -1126,12 +1173,17 @@ func (pe *PluginEngine) dispatchMessage(ev adapter.Event) DispatchResult {
 			continue
 		}
 		// 设置该插件当前事件：回调内 jn.agent.get_current_chat_area 读到本事件
+		prevEv, prevExecution := p.currentEv, p.currentExecution
 		p.currentEv = pluginEvent
+		p.currentExecution = PluginExecutionContext{}
 		fn := p.State.GetGlobal("on_message")
 		if fn.Type() != lua.LTFunction {
+			p.currentEv, p.currentExecution = prevEv, prevExecution
 			p.stateMu.Unlock()
 			continue
 		}
+		execution := pe.beginExecution(p, pluginEvent, "on_message")
+		p.currentExecution = execution
 		table := eventToLuaTable(p.State, pluginEvent)
 		p.State.Push(fn)
 		p.State.Push(table)
@@ -1139,7 +1191,9 @@ func (pe *PluginEngine) dispatchMessage(ev adapter.Event) DispatchResult {
 		if err := p.State.PCall(1, 2, nil); err != nil { // 返回值: consumed, skip_reply
 			log.Error("插件 on_message 错误", "plugin", p.Manifest.Name, "err", err)
 			metrics.PluginHookErrorsTotal.WithLabelValues(filepath.Base(p.Dir), "on_message").Inc()
+			p.currentEv, p.currentExecution = prevEv, prevExecution
 			p.stateMu.Unlock()
+			pe.finishExecution(execution, "failed")
 			continue
 		}
 		metrics.PluginHookDuration.WithLabelValues(filepath.Base(p.Dir), "on_message").Observe(time.Since(start).Seconds())
@@ -1147,7 +1201,14 @@ func (pe *PluginEngine) dispatchMessage(ev adapter.Event) DispatchResult {
 		consumedRet := p.State.Get(-2)
 		skipReplyRet := p.State.Get(-1)
 		p.State.Pop(2)
+		p.currentEv, p.currentExecution = prevEv, prevExecution
 		p.stateMu.Unlock()
+		consumed, _ := consumedRet.(lua.LBool)
+		skipReply, _ := skipReplyRet.(lua.LBool)
+		if consumed || skipReply {
+			pe.activateAudit(execution)
+		}
+		pe.finishExecution(execution, "completed")
 
 		if consumedRet.Type() == lua.LTBool && bool(consumedRet.(lua.LBool)) {
 			anyConsumed = true
@@ -1175,12 +1236,17 @@ func (pe *PluginEngine) onCronJob(event EventData, pluginIDs []string) bool {
 			continue
 		}
 		// 设置该插件当前事件（回调内 jn.agent API 读到本事件）
+		prevEv, prevExecution := p.currentEv, p.currentExecution
 		p.currentEv = event
+		p.currentExecution = PluginExecutionContext{}
 		fn := p.State.GetGlobal("on_cronjob")
 		if fn.Type() != lua.LTFunction {
+			p.currentEv, p.currentExecution = prevEv, prevExecution
 			p.stateMu.Unlock()
 			continue
 		}
+		execution := pe.beginExecution(p, event, "on_cronjob")
+		p.currentExecution = execution
 		table := eventToLuaTable(p.State, event)
 		p.State.Push(fn)
 		p.State.Push(table)
@@ -1188,13 +1254,17 @@ func (pe *PluginEngine) onCronJob(event EventData, pluginIDs []string) bool {
 		if err := p.State.PCall(1, 1, nil); err != nil {
 			log.Error("插件 on_cronjob 错误", "plugin", p.Manifest.Name, "err", err)
 			metrics.PluginHookErrorsTotal.WithLabelValues(filepath.Base(p.Dir), "on_cronjob").Inc()
+			p.currentEv, p.currentExecution = prevEv, prevExecution
 			p.stateMu.Unlock()
+			pe.finishExecution(execution, "failed")
 			continue
 		}
 		metrics.PluginHookDuration.WithLabelValues(filepath.Base(p.Dir), "on_cronjob").Observe(time.Since(start).Seconds())
 		consumedRet := p.State.Get(-1)
 		p.State.Pop(1)
+		p.currentEv, p.currentExecution = prevEv, prevExecution
 		p.stateMu.Unlock()
+		pe.finishExecution(execution, "completed")
 		if consumedRet.Type() == lua.LTBool && bool(consumedRet.(lua.LBool)) {
 			return true
 		}
@@ -1221,12 +1291,17 @@ func (pe *PluginEngine) onNotice(event EventData) bool {
 			continue
 		}
 		// 设置该插件当前事件（回调内 jn.agent API 读到本事件）
+		prevEv, prevExecution := p.currentEv, p.currentExecution
 		p.currentEv = event
+		p.currentExecution = PluginExecutionContext{}
 		fn := p.State.GetGlobal("on_notice")
 		if fn.Type() != lua.LTFunction {
+			p.currentEv, p.currentExecution = prevEv, prevExecution
 			p.stateMu.Unlock()
 			continue
 		}
+		execution := pe.beginExecution(p, event, "on_notice")
+		p.currentExecution = execution
 		table := eventToLuaTable(p.State, event)
 		p.State.Push(fn)
 		p.State.Push(table)
@@ -1234,13 +1309,17 @@ func (pe *PluginEngine) onNotice(event EventData) bool {
 		if err := p.State.PCall(1, 1, nil); err != nil {
 			log.Error("插件 on_notice 错误", "plugin", p.Manifest.Name, "err", err)
 			metrics.PluginHookErrorsTotal.WithLabelValues(filepath.Base(p.Dir), "on_notice").Inc()
+			p.currentEv, p.currentExecution = prevEv, prevExecution
 			p.stateMu.Unlock()
+			pe.finishExecution(execution, "failed")
 			continue
 		}
 		metrics.PluginHookDuration.WithLabelValues(filepath.Base(p.Dir), "on_notice").Observe(time.Since(start).Seconds())
 		consumedRet := p.State.Get(-1)
 		p.State.Pop(1)
+		p.currentEv, p.currentExecution = prevEv, prevExecution
 		p.stateMu.Unlock()
+		pe.finishExecution(execution, "completed")
 		if consumedRet.Type() == lua.LTBool && bool(consumedRet.(lua.LBool)) {
 			return true
 		}
@@ -1257,12 +1336,17 @@ func (pe *PluginEngine) onRequest(event EventData) bool {
 			continue
 		}
 		// 设置该插件当前事件（回调内 jn.agent API 读到本事件）
+		prevEv, prevExecution := p.currentEv, p.currentExecution
 		p.currentEv = event
+		p.currentExecution = PluginExecutionContext{}
 		fn := p.State.GetGlobal("on_request")
 		if fn.Type() != lua.LTFunction {
+			p.currentEv, p.currentExecution = prevEv, prevExecution
 			p.stateMu.Unlock()
 			continue
 		}
+		execution := pe.beginExecution(p, event, "on_request")
+		p.currentExecution = execution
 		table := eventToLuaTable(p.State, event)
 		p.State.Push(fn)
 		p.State.Push(table)
@@ -1270,13 +1354,17 @@ func (pe *PluginEngine) onRequest(event EventData) bool {
 		if err := p.State.PCall(1, 1, nil); err != nil {
 			log.Error("插件 on_request 错误", "plugin", p.Manifest.Name, "err", err)
 			metrics.PluginHookErrorsTotal.WithLabelValues(filepath.Base(p.Dir), "on_request").Inc()
+			p.currentEv, p.currentExecution = prevEv, prevExecution
 			p.stateMu.Unlock()
+			pe.finishExecution(execution, "failed")
 			continue
 		}
 		metrics.PluginHookDuration.WithLabelValues(filepath.Base(p.Dir), "on_request").Observe(time.Since(start).Seconds())
 		consumedRet := p.State.Get(-1)
 		p.State.Pop(1)
+		p.currentEv, p.currentExecution = prevEv, prevExecution
 		p.stateMu.Unlock()
+		pe.finishExecution(execution, "completed")
 		if consumedRet.Type() == lua.LTBool && bool(consumedRet.(lua.LBool)) {
 			return true
 		}
@@ -1296,12 +1384,17 @@ func (pe *PluginEngine) onWebhook(event EventData) (consumed bool, reply string)
 			continue
 		}
 		// 设置该插件当前事件（回调内 jn.agent API 读到本事件）
+		prevEv, prevExecution := p.currentEv, p.currentExecution
 		p.currentEv = event
+		p.currentExecution = PluginExecutionContext{}
 		fn := p.State.GetGlobal("on_webhook")
 		if fn.Type() != lua.LTFunction {
+			p.currentEv, p.currentExecution = prevEv, prevExecution
 			p.stateMu.Unlock()
 			continue
 		}
+		execution := pe.beginExecution(p, event, "on_webhook")
+		p.currentExecution = execution
 		table := eventToLuaTable(p.State, event)
 		p.State.Push(fn)
 		p.State.Push(table)
@@ -1309,14 +1402,18 @@ func (pe *PluginEngine) onWebhook(event EventData) (consumed bool, reply string)
 		if err := p.State.PCall(1, 2, nil); err != nil {
 			log.Error("插件 on_webhook 错误", "plugin", p.Manifest.Name, "err", err)
 			metrics.PluginHookErrorsTotal.WithLabelValues(filepath.Base(p.Dir), "on_webhook").Inc()
+			p.currentEv, p.currentExecution = prevEv, prevExecution
 			p.stateMu.Unlock()
+			pe.finishExecution(execution, "failed")
 			continue
 		}
 		metrics.PluginHookDuration.WithLabelValues(filepath.Base(p.Dir), "on_webhook").Observe(time.Since(start).Seconds())
 		replyRet := p.State.Get(-1)
 		consumedRet := p.State.Get(-2)
 		p.State.Pop(2)
+		p.currentEv, p.currentExecution = prevEv, prevExecution
 		p.stateMu.Unlock()
+		pe.finishExecution(execution, "completed")
 		if consumedRet.Type() == lua.LTBool && bool(consumedRet.(lua.LBool)) {
 			r := ""
 			if replyRet.Type() == lua.LTString {
@@ -1434,6 +1531,11 @@ func (pe *PluginEngine) injectBaseAPI(L *lua.LState, pluginName string, permissi
 	// Cache
 	if hasPerm("cache") && pe.cache != nil {
 		pe.injectCache(L, pluginName)
+	}
+
+	// Memory V2：只允许插件提交当前 execution 所属 ChatArea 的结构化候选。
+	if hasPerm("memory") && pe.memorySink != nil {
+		pe.injectMemory(L, pluginName)
 	}
 
 	// T2I
@@ -1569,6 +1671,15 @@ func (pe *PluginEngine) injectCommandAPI(L *lua.LState, pluginName string) {
 					reply := ""
 					if retReply.Type() == lua.LTString {
 						reply = string(retReply.(lua.LString))
+					} else if replyTable, ok := retReply.(*lua.LTable); ok {
+						if message := replyTable.RawGetString("message"); message.Type() == lua.LTString {
+							reply = string(message.(lua.LString))
+						}
+						if memory := replyTable.RawGetString("memory"); memory.Type() == lua.LTString {
+							if p := pluginRef(L); p != nil {
+								p.currentExecution.OutputMemory = string(memory.(lua.LString))
+							}
+						}
 					}
 					return consumed, reply, nil
 				})
@@ -1764,7 +1875,7 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		}
 	}
 
-	parseOutboundArg := func(L *lua.LState) any {
+	parseOutboundArg := func(L *lua.LState) (any, string) {
 		arg := L.Get(2)
 		var msg any
 		if arg.Type() == lua.LTTable {
@@ -1774,10 +1885,27 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		} else {
 			msg = arg.String()
 		}
-		return applyReplyTo(msg, L.Get(3)) // 可选 reply_to=被引用消息ID
+		replyTo := L.Get(3)
+		memoryOverride := ""
+		if opts, ok := replyTo.(*lua.LTable); ok {
+			replyTo = opts.RawGetString("reply_to")
+			if v := opts.RawGetString("memory"); v.Type() == lua.LTString {
+				memoryOverride = string(v.(lua.LString))
+			}
+		}
+		return applyReplyTo(msg, replyTo), memoryOverride
 	}
 
-	dispatchSentMsg := func(msgType string, targetID, msgID int64, sendKind string, msg any) {
+	dispatchSentMsg := func(msgType string, targetID, msgID int64, sendKind string, msg any, extra ...any) {
+		execution := PluginExecutionContext{}
+		override := ""
+		if len(extra) > 0 {
+			execution, _ = extra[0].(PluginExecutionContext)
+		}
+		if len(extra) > 1 {
+			override, _ = extra[1].(string)
+		}
+		policy, extract := pe.outputPolicy(pluginName, override)
 		pe.emitOutboundAsync(OutboundEvent{
 			SourcePlugin: pluginName,
 			MessageType:  msgType,
@@ -1785,10 +1913,13 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			SendKind:     sendKind,
 			MessageID:    msgID,
 			Msg:          msg,
+			Execution:    execution, Memory: policy, AllowExtract: extract,
 		})
+		pe.finishDirectSendExecution(execution, "completed")
 	}
 
-	dispatchSentForward := func(msgType string, targetID, msgID int64, nodes []adapter.ForwardNode) {
+	dispatchSentForward := func(msgType string, targetID, msgID int64, nodes []adapter.ForwardNode, execution PluginExecutionContext) {
+		policy, extract := pe.outputPolicy(pluginName, "")
 		pe.emitOutboundAsync(OutboundEvent{
 			SourcePlugin: pluginName,
 			MessageType:  msgType,
@@ -1796,37 +1927,43 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			SendKind:     "forward",
 			MessageID:    msgID,
 			Nodes:        nodes,
+			Execution:    execution, Memory: policy, AllowExtract: extract,
 		})
+		pe.finishDirectSendExecution(execution, "completed")
 	}
 
 	obTable := L.NewTable()
 	funcs := map[string]lua.LGFunction{
 		"send_private_msg": func(L *lua.LState) int {
 			userID := int64(L.CheckNumber(1))
-			msg := parseOutboundArg(L)
+			msg, memoryOverride := parseOutboundArg(L)
+			execution := pe.executionForSend(L, pluginName)
 			// 插件发消息异步，不阻塞命令 handler 返回
 			go func() {
 				t0 := time.Now()
 				if msgID, err := sendAdp.SendPrivateMsg(userID, msg); err != nil {
 					log.Warn("插件异步发送私聊消息失败", "plugin", pluginName, "user_id", userID, "err", err)
+					pe.auditFailedSend(execution, "private", userID, "msg")
 				} else {
 					log.Debug("插件异步发送私聊消息完成", "plugin", pluginName, "user_id", userID, "dur_ms", time.Since(t0).Milliseconds())
-					dispatchSentMsg("private", userID, msgID, "msg", msg)
+					dispatchSentMsg("private", userID, msgID, "msg", msg, execution, memoryOverride)
 				}
 			}()
 			return pushOk(L)
 		},
 		"send_group_msg": func(L *lua.LState) int {
 			groupID := int64(L.CheckNumber(1))
-			msg := parseOutboundArg(L)
+			msg, memoryOverride := parseOutboundArg(L)
+			execution := pe.executionForSend(L, pluginName)
 			// 插件发消息异步，不阻塞命令 handler 返回
 			go func() {
 				t0 := time.Now()
 				if msgID, err := sendAdp.SendGroupMsg(groupID, msg); err != nil {
 					log.Warn("插件异步发送群消息失败", "plugin", pluginName, "group_id", groupID, "err", err)
+					pe.auditFailedSend(execution, "group", groupID, "msg")
 				} else {
 					log.Debug("插件异步发送群消息完成", "plugin", pluginName, "group_id", groupID, "dur_ms", time.Since(t0).Milliseconds())
-					dispatchSentMsg("group", groupID, msgID, "msg", msg)
+					dispatchSentMsg("group", groupID, msgID, "msg", msg, execution, memoryOverride)
 				}
 			}()
 			return pushOk(L)
@@ -1836,12 +1973,14 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		"send_group_sticker": func(L *lua.LState) int {
 			groupID := int64(L.CheckNumber(1))
 			stickerID := L.CheckString(2)
+			execution := pe.executionForSend(L, pluginName)
 			go func() {
 				msg := fmt.Sprintf("[CQ:image,file=stk://%s,subType=1]", stickerID)
 				if msgID, err := sendAdp.SendGroupMsg(groupID, msg); err != nil {
 					log.Warn("插件异步发送群表情失败", "plugin", pluginName, "group_id", groupID, "sticker", stickerID, "err", err)
+					pe.auditFailedSend(execution, "group", groupID, "sticker")
 				} else {
-					dispatchSentMsg("group", groupID, msgID, "sticker", msg)
+					dispatchSentMsg("group", groupID, msgID, "sticker", msg, execution)
 				}
 			}()
 			return pushOk(L)
@@ -1849,31 +1988,39 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 		"send_private_sticker": func(L *lua.LState) int {
 			userID := int64(L.CheckNumber(1))
 			stickerID := L.CheckString(2)
+			execution := pe.executionForSend(L, pluginName)
 			go func() {
 				msg := fmt.Sprintf("[CQ:image,file=stk://%s,subType=1]", stickerID)
 				if msgID, err := sendAdp.SendPrivateMsg(userID, msg); err != nil {
 					log.Warn("插件异步发送私聊表情失败", "plugin", pluginName, "user_id", userID, "sticker", stickerID, "err", err)
+					pe.auditFailedSend(execution, "private", userID, "sticker")
 				} else {
-					dispatchSentMsg("private", userID, msgID, "sticker", msg)
+					dispatchSentMsg("private", userID, msgID, "sticker", msg, execution)
 				}
 			}()
 			return pushOk(L)
 		},
 		"send_private_msg_sync": func(L *lua.LState) int {
 			userID := int64(L.CheckNumber(1))
-			msg := parseOutboundArg(L)
+			msg, memoryOverride := parseOutboundArg(L)
+			execution := pe.executionForSend(L, pluginName)
 			msgID, err := sendAdp.SendPrivateMsg(userID, msg)
 			if err == nil {
-				dispatchSentMsg("private", userID, msgID, "msg", msg)
+				dispatchSentMsg("private", userID, msgID, "msg", msg, execution, memoryOverride)
+			} else {
+				pe.auditFailedSend(execution, "private", userID, "msg")
 			}
 			return pushResult(L, err)
 		},
 		"send_group_msg_sync": func(L *lua.LState) int {
 			groupID := int64(L.CheckNumber(1))
-			msg := parseOutboundArg(L)
+			msg, memoryOverride := parseOutboundArg(L)
+			execution := pe.executionForSend(L, pluginName)
 			msgID, err := sendAdp.SendGroupMsg(groupID, msg)
 			if err == nil {
-				dispatchSentMsg("group", groupID, msgID, "msg", msg)
+				dispatchSentMsg("group", groupID, msgID, "msg", msg, execution, memoryOverride)
+			} else {
+				pe.auditFailedSend(execution, "group", groupID, "msg")
 			}
 			return pushResult(L, err)
 		},
@@ -1886,12 +2033,14 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			if len(nodes) == 0 {
 				return pushResult(L, fmt.Errorf("合并转发节点不能为空"))
 			}
+			execution := pe.executionForSend(L, pluginName)
 			// 插件发消息异步，不阻塞命令 handler 返回
 			go func() {
 				if msgID, err := sendAdp.SendGroupForwardMsg(groupID, nodes); err != nil {
 					log.Warn("插件异步发送群合并转发失败", "plugin", pluginName, "group_id", groupID, "nodes", len(nodes), "err", err)
+					pe.auditFailedSend(execution, "group", groupID, "forward")
 				} else {
-					dispatchSentForward("group", groupID, msgID, nodes)
+					dispatchSentForward("group", groupID, msgID, nodes, execution)
 				}
 			}()
 			return pushOk(L)
@@ -1902,11 +2051,13 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			if len(nodes) == 0 {
 				return pushResult(L, fmt.Errorf("合并转发节点不能为空"))
 			}
+			execution := pe.executionForSend(L, pluginName)
 			id, err := sendAdp.SendGroupForwardMsg(groupID, nodes)
 			if err != nil {
+				pe.auditFailedSend(execution, "group", groupID, "forward")
 				return pushResult(L, err)
 			}
-			dispatchSentForward("group", groupID, id, nodes)
+			dispatchSentForward("group", groupID, id, nodes, execution)
 			L.Push(lua.LNumber(id))
 			return 1
 		},
@@ -1916,11 +2067,13 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			if len(nodes) == 0 {
 				return pushResult(L, fmt.Errorf("合并转发节点不能为空"))
 			}
+			execution := pe.executionForSend(L, pluginName)
 			go func() {
 				if msgID, err := sendAdp.SendPrivateForwardMsg(userID, nodes); err != nil {
 					log.Warn("插件异步发送私聊合并转发失败", "plugin", pluginName, "user_id", userID, "nodes", len(nodes), "err", err)
+					pe.auditFailedSend(execution, "private", userID, "forward")
 				} else {
-					dispatchSentForward("private", userID, msgID, nodes)
+					dispatchSentForward("private", userID, msgID, nodes, execution)
 				}
 			}()
 			return pushOk(L)
@@ -1931,11 +2084,13 @@ func (pe *PluginEngine) injectOneBot11(L *lua.LState, pluginName string) {
 			if len(nodes) == 0 {
 				return pushResult(L, fmt.Errorf("合并转发节点不能为空"))
 			}
+			execution := pe.executionForSend(L, pluginName)
 			id, err := sendAdp.SendPrivateForwardMsg(userID, nodes)
 			if err != nil {
+				pe.auditFailedSend(execution, "private", userID, "forward")
 				return pushResult(L, err)
 			}
-			dispatchSentForward("private", userID, id, nodes)
+			dispatchSentForward("private", userID, id, nodes, execution)
 			L.Push(lua.LNumber(id))
 			return 1
 		},
@@ -3260,7 +3415,7 @@ func (pe *PluginEngine) injectAgent(L *lua.LState) {
 			return 1
 		},
 
-		// 短期记忆 Compact
+		// 将当前会话的 Memory V2 形成任务提前排队。
 		"compact_memory": func(L *lua.LState) int {
 			if agentOp == nil {
 				return pushResult(L, fmt.Errorf("agent operator 不可用"))
@@ -3270,11 +3425,13 @@ func (pe *PluginEngine) injectAgent(L *lua.LState) {
 			if areaID == "" {
 				return pushResult(L, fmt.Errorf("无法获取当前 Chat-Area ID"))
 			}
-			err := agentOp.CompactMemory(context.Background(), areaID)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			err := agentOp.CompactMemory(ctx, areaID)
 			if err != nil {
 				return pushResult(L, err)
 			}
-			L.Push(lua.LString("短期记忆已 Compact 并写入长期记忆"))
+			L.Push(lua.LString("已安排当前会话的 Memory V2 压缩"))
 			return 1
 		},
 	}
@@ -3450,6 +3607,10 @@ func (pe *PluginEngine) submitAsync(L *lua.LState, pluginName, kind string, time
 	}
 	// 快照触发事件（持 stateMu 执行 Lua 期间读取，无需额外锁）
 	ev := currentEventOf(L)
+	execution := PluginExecutionContext{}
+	if p := pluginRef(L); p != nil {
+		execution = p.currentExecution
+	}
 	id := atomic.AddUint64(&pe.asyncSeq, 1)
 	go func() {
 		var (
@@ -3463,7 +3624,7 @@ func (pe *PluginEngine) submitAsync(L *lua.LState, pluginName, kind string, time
 		}
 		defer cancel()
 		result, err := run(ctx)
-		pe.asyncCh <- asyncTask{pluginName: pluginName, kind: kind, api: api, reqID: id, result: result, err: err, event: ev}
+		pe.asyncCh <- asyncTask{pluginName: pluginName, kind: kind, api: api, reqID: id, result: result, err: err, event: ev, execution: execution}
 	}()
 	return id, nil
 }
@@ -3495,11 +3656,16 @@ func (pe *PluginEngine) runAsyncCallbacks() {
 			p.stateMu.Unlock()
 			continue
 		}
-		// 恢复任务触发时的事件：回调内 jn.agent API 读到任务所属会话
+		// 恢复任务触发时的事件，并为回调创建父子 execution。这样回调中
+		// 的多条异步发送共享同一个回调 execution，同时仍可追溯原始触发。
+		prevEv, prevExecution := p.currentEv, p.currentExecution
 		p.currentEv = task.event
+		p.currentExecution = task.execution
 		L := p.State
 		fn := L.GetGlobal(task.api.Entry)
 		if fn.Type() == lua.LTFunction {
+			execution := pe.beginExecutionWithParent(p, task.event, "async_callback", task.execution.ID)
+			p.currentExecution = execution
 			vals := task.api.Encode(L, task.result, task.err)
 			nargs := 1 // req_id
 			L.Push(fn)
@@ -3520,10 +3686,14 @@ func (pe *PluginEngine) runAsyncCallbacks() {
 			for _, v := range vals {
 				L.Push(v)
 			}
+			status := "completed"
 			if err := L.PCall(nargs+len(vals), 0, nil); err != nil {
 				log.Error("插件异步回调错误", "plugin", task.pluginName, "kind", task.kind, "err", err)
+				status = "failed"
 			}
+			pe.finishExecution(execution, status)
 		}
+		p.currentEv, p.currentExecution = prevEv, prevExecution
 		p.stateMu.Unlock()
 	}
 }
@@ -3716,6 +3886,12 @@ func (pe *PluginEngine) readManifest(dir string) (*Manifest, error) {
 	}
 	if m.Entry == "" {
 		m.Entry = "main.lua"
+	}
+	if m.Memory.Output != "" && m.Memory.Output != PluginMemoryWorking && m.Memory.Output != PluginMemoryNone {
+		return nil, fmt.Errorf("memory.output 仅支持 working/none")
+	}
+	if m.Memory.LongTerm != "" && m.Memory.LongTerm != PluginMemoryExplicit && m.Memory.LongTerm != PluginMemoryExtract {
+		return nil, fmt.Errorf("memory.long_term 仅支持 explicit/extract")
 	}
 	// 兼容旧 YAML：若文件中未显式声明 enabled，默认视为 true
 	if !bytes.Contains(data, []byte("\nenabled")) && !bytes.HasPrefix(bytes.TrimSpace(data), []byte("enabled")) {

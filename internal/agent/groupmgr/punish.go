@@ -4,17 +4,19 @@ import (
 	"context"
 	"embed"
 	"encoding/base64"
+	"fmt"
 	"math/rand"
 	"strconv"
+	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	"JuanNiang-Neo/internal/adapter"
 	"JuanNiang-Neo/internal/agent/stats"
 	"JuanNiang-Neo/internal/core/dao"
 	"JuanNiang-Neo/internal/metrics"
 	"JuanNiang-Neo/internal/otelx"
-
-	"go.opentelemetry.io/otel/attribute"
 )
 
 // 静态图（go:embed，刷屏警告/复读警告配图，原 redrock_group_manager img/ 目录）。
@@ -143,19 +145,33 @@ func (m *Manager) punish(ctx context.Context, ev adapter.Event, reason, category
 	// 回复/管理员通知中注明（QQ 撤回有时限，LLM 异步追罚路径易超时，不可静默）
 	recallFailed := false
 	if derr := m.adp.DeleteMsg(ev.Message.MessageID); derr != nil {
+		m.recordAction(ctx, groupID, userID, ev.Message.MessageID, 0, "recall", "failed", "撤回违规消息", derr)
 		log.Warn("撤回违规消息失败", "user", userID, "group", groupID, "err", derr)
 		recallFailed = true
+	} else {
+		m.recordAction(ctx, groupID, userID, ev.Message.MessageID, 0, "recall", "succeeded", "撤回违规消息", nil)
 	}
 	switch {
 	case count == 1:
 		action = "warn"
 	case count == 2:
 		action = "mute"
-		_ = m.adp.BanGroupMember(groupID, userID, muteSeconds)
-		_, _ = m.dao.StatIncr(ctx, gkey(groupID, "stats:mute"))
+		banErr := m.adp.BanGroupMember(groupID, userID, muteSeconds)
+		if banErr == nil {
+			m.recordAction(ctx, groupID, userID, 0, muteSeconds, "mute", "succeeded", fmt.Sprintf("因违规禁言成员 %d %d 秒", userID, muteSeconds), nil)
+		} else {
+			m.recordAction(ctx, groupID, userID, 0, muteSeconds, "mute", "failed", "因违规禁言成员", banErr)
+		}
+		if banErr == nil {
+			_, _ = m.dao.StatIncr(ctx, gkey(groupID, "stats:mute"))
+		} else {
+			action = "mute_failed"
+			m.notifyAdmins(ev, fmt.Sprintf("成员 %d 禁言失败，请人工处理", userID))
+		}
 	default:
 		action = "kick"
 		if err := m.adp.KickGroupMember(groupID, userID, false); err != nil {
+			m.recordAction(ctx, groupID, userID, 0, 0, "kick", "failed", fmt.Sprintf("因违规移出成员 %d", userID), err)
 			// 踢人失败：保留违规次数（下次仍按第 3 级），通知管理员人工处理；
 			// 直接返回，不再落入公共出口重复计数（kick_failed 已单独上报）
 			log.Warn("踢人失败", "user", userID, "group", groupID, "err", err)
@@ -167,6 +183,7 @@ func (m *Manager) punish(ctx context.Context, ev adapter.Event, reason, category
 			m.notifyAdmins(ev, itoa(userID)+" "+reason+"（第 "+strconv.Itoa(count)+" 次）-> "+note+"，请管理员人工处理")
 			return
 		}
+		m.recordAction(ctx, groupID, userID, 0, 0, "kick", "succeeded", fmt.Sprintf("因违规移出成员 %d", userID), nil)
 		_ = m.dao.ViolationSet(ctx, groupID, userID, 0, dao.ViolationMeta{})
 		_, _ = m.dao.StatIncr(ctx, gkey(groupID, "stats:kick"))
 	}
@@ -178,13 +195,18 @@ func (m *Manager) punish(ctx context.Context, ev adapter.Event, reason, category
 		category = "ad"
 	}
 	bucket := tierTemplates[category][min(count-1, 2)]
-	reply := bucket[rand.Intn(len(bucket))]
+	reply := strings.ReplaceAll(bucket[rand.Intn(len(bucket))], "30 分钟", fmt.Sprintf("%d 秒", muteSeconds))
+	if action == "mute_failed" {
+		reply = "本次禁言未执行成功，已通知管理员处理。"
+	}
 	if recallFailed {
 		reply += "（原消息撤回失败）"
 	}
-	m.replyGroup(ev, reply)
+	if sent := m.replyGroup(ev, reply); sent && action == "warn" {
+		_, _ = m.dao.StatIncr(ctx, gkey(groupID, "stats:warn"))
+	}
 
-	actionText := map[string]string{"warn": "撤回并警告", "mute": "撤回并禁言30分钟", "kick": "撤回并踢出群聊"}[action]
+	actionText := map[string]string{"warn": "撤回并警告", "mute": fmt.Sprintf("禁言 %d 秒", muteSeconds), "mute_failed": "禁言失败", "kick": "踢出群聊"}[action]
 	notifyText := itoa(userID) + " " + reason + "（第 " + strconv.Itoa(count) + " 次）-> " + actionText
 	if recallFailed {
 		notifyText += "（原消息撤回失败）"
@@ -205,16 +227,24 @@ func violationUsername(ev adapter.Event) string {
 }
 
 // replyGroup 群聊 @ 发信人回复。
-func (m *Manager) replyGroup(ev adapter.Event, text string) {
-	_, _ = m.adp.SendGroupMsg(ev.Message.GroupID, []adapter.Segment{
+func (m *Manager) replyGroup(ev adapter.Event, text string) bool {
+	id, err := m.adp.SendGroupMsg(ev.Message.GroupID, []adapter.Segment{
 		{Type: "at", Data: map[string]any{"qq": itoa(ev.Message.UserID)}},
 		{Type: "text", Data: map[string]any{"text": " " + text}},
 	})
-	m.emitStatsReply(ev, text)
+	status := adapter.DeliveryStatus(id, err)
+	if status == "sent" {
+		status = "succeeded"
+	}
+	m.recordAction(context.Background(), ev.Message.GroupID, ev.Message.UserID, id, 0, "warning", status, text, err)
+	if status == "succeeded" {
+		m.emitStatsReply(ev, text)
+	}
+	return status == "succeeded"
 }
 
 // replyGroupImage 群聊 @ 发信人回复 + 图片。
-func (m *Manager) replyGroupImage(ev adapter.Event, text, b64 string) {
+func (m *Manager) replyGroupImage(ev adapter.Event, text, b64 string) bool {
 	segments := []adapter.Segment{
 		{Type: "at", Data: map[string]any{"qq": itoa(ev.Message.UserID)}},
 		{Type: "text", Data: map[string]any{"text": " " + text}},
@@ -222,8 +252,16 @@ func (m *Manager) replyGroupImage(ev adapter.Event, text, b64 string) {
 	if b64 != "" {
 		segments = append(segments, adapter.Segment{Type: "image", Data: map[string]any{"file": b64}})
 	}
-	_, _ = m.adp.SendGroupMsg(ev.Message.GroupID, segments)
-	m.emitStatsReply(ev, text)
+	id, err := m.adp.SendGroupMsg(ev.Message.GroupID, segments)
+	status := adapter.DeliveryStatus(id, err)
+	if status == "sent" {
+		status = "succeeded"
+	}
+	m.recordAction(context.Background(), ev.Message.GroupID, ev.Message.UserID, id, 0, "warning", status, text, err)
+	if status == "succeeded" {
+		m.emitStatsReply(ev, text)
+	}
+	return status == "succeeded"
 }
 
 // statsReplyTextMax 群管理回复统计文本截断长度（rune）。

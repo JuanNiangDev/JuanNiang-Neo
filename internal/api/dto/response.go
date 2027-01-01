@@ -1,9 +1,10 @@
 package dto
 
 import (
+	"time"
+
 	"JuanNiang-Neo/internal/adapter"
 	"JuanNiang-Neo/internal/core/models"
-	"time"
 )
 
 var (
@@ -32,7 +33,6 @@ var (
 	PluginNotExist          = Response{Status: 40021, Info: "Plugin 不存在"}
 	PluginLoadFail          = Response{Status: 40022, Info: "插件加载失败"}
 	ChatAreaNotFound        = Response{Status: 40023, Info: "ChatArea 不存在"}
-	MemoryConfigNotFound    = Response{Status: 40024, Info: "Memory 配置不存在"}
 	AdapterConfigNotFound   = Response{Status: 40025, Info: "adapter 配置不存在"}
 	T2IConfigNotFound       = Response{Status: 40026, Info: "T2I 配置不存在"}
 	SandboxConfigNotFound   = Response{Status: 40027, Info: "Sandbox 配置不存在"}
@@ -182,6 +182,8 @@ type PromptResp struct {
 	IsActive  bool              `json:"is_active"`
 	IsSystem  bool              `json:"is_system"`
 	CreatedAt time.Time         `json:"created_at"`
+	UpdatedAt time.Time         `json:"updated_at"`
+	Source    string            `json:"source"`
 }
 
 type ToolConfigResp struct {
@@ -238,23 +240,6 @@ type SessionResp struct {
 	CreatedAt  time.Time      `json:"created_at"`
 }
 
-type ShortTermMemoryResp struct {
-	ID          string    `json:"id"`
-	ChatAreaID  string    `json:"chat_area_id"`
-	WindowSize  int       `json:"window_size"`
-	AutoCompact bool      `json:"auto_compact"`
-	CreatedAt   time.Time `json:"created_at"`
-}
-
-type LongTermMemoryResp struct {
-	ID             string    `json:"id"`
-	ChatAreaID     string    `json:"chat_area_id"`
-	HotAreaSize    int       `json:"hot_area_size"`
-	HotMemoryTTL   int       `json:"hot_memory_ttl"`
-	GCIntervalDays int       `json:"gc_interval_days"` // 记忆 GC 周期（天），默认 7
-	CreatedAt      time.Time `json:"created_at"`
-}
-
 type ChatAreaResp struct {
 	ID        string          `json:"id"`
 	AreaType  models.AreaType `json:"area_type"`
@@ -263,14 +248,18 @@ type ChatAreaResp struct {
 }
 
 type ChatRecordResp struct {
-	ID         int64          `json:"id"`
-	ChatAreaID string         `json:"chat_area_id"`
-	UserID     int64          `json:"user_id"`
-	Role       string         `json:"role"`
-	Content    string         `json:"content"`
-	TokenCount int            `json:"token_count"`
-	ToolCalls  models.JSONMap `json:"tool_calls"`
-	CreatedAt  time.Time      `json:"created_at"`
+	ID          int64          `json:"id"`
+	ChatAreaID  string         `json:"chat_area_id"`
+	UserID      int64          `json:"user_id"`
+	Role        string         `json:"role"`
+	Content     string         `json:"content"`
+	TokenCount  int            `json:"token_count"`
+	ToolCalls   models.JSONMap `json:"tool_calls"`
+	Source      string         `json:"source"`
+	SourceRef   string         `json:"source_ref,omitempty"`
+	Metadata    models.JSONMap `json:"metadata,omitempty"`
+	CreatedAt   time.Time      `json:"created_at"`
+	ForgottenAt *time.Time     `json:"forgotten_at,omitempty"`
 }
 
 type OverviewResp struct {
@@ -499,7 +488,7 @@ type ReplyStrategyResp struct {
 	BotName            string  `json:"bot_name"`
 	StripMarkdown      bool    `json:"strip_markdown"`
 	AgentLite          bool    `json:"agent_lite"`
-	RelevancePrompt    string  `json:"relevance_prompt"`  // 相关性检测自定义提示词
+	RelevancePrompt    string  `json:"relevance_prompt"`  // 相关性检测补充策略
 	RelevanceModel     string  `json:"relevance_model"`   // 相关性检测使用的 Text Provider ID
 	RelevanceTimeout   int     `json:"relevance_timeout"` // 相关性检测超时（秒）
 	LLMTimeout         int     `json:"llm_timeout"`       // LLM 请求全局默认等待超时（秒）
@@ -522,7 +511,7 @@ type GroupMgrConfigResp struct {
 	CopyThreshold        int      `json:"copy_threshold"`
 	ViolationMuteSeconds int      `json:"violation_mute_seconds"`
 	ExcludeGroups        []string `json:"exclude_groups"`
-	LLMPrompt            string   `json:"llm_prompt"`   // 统一检测提示词
+	LLMPrompt            string   `json:"llm_prompt"`   // 统一检测补充策略
 	LLMCriteria          string   `json:"llm_criteria"` // 已废弃（兼容）
 	LLMGrayPrompt        string   `json:"llm_gray_prompt"`
 	LLMHighRiskPrompt    string   `json:"llm_high_risk_prompt"`

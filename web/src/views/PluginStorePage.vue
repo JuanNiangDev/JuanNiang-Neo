@@ -3,8 +3,7 @@
     <div class="page-header d-flex align-center">
       <div class="flex-grow-1">
         <div class="page-title"><v-icon class="me-2" color="primary">mdi-storefront-outline</v-icon>Plugin 商店</div>
-        <div class="page-subtitle">浏览并安装社区插件</div>
-      </div>
+        </div>
       <div class="d-flex" style="gap:8px">
         <v-btn variant="tonal" color="primary" prepend-icon="mdi-refresh" :loading="loading" @click="fetchStore">刷新</v-btn>
         <v-btn variant="tonal" color="info" prepend-icon="mdi-cog" @click="settingsDialog = true">镜像源设置</v-btn>

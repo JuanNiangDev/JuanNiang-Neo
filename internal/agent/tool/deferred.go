@@ -14,14 +14,20 @@ type DeferredSend struct {
 	MessageType string // "private" / "group"
 	TargetID    int64  // 私聊: user_id; 群聊: group_id
 	Message     any
+	CallID      string
 	Delivery    bool // 主要交付消息（send_*_msg）：投递到当前会话后应抑制最终回复，避免复述
 }
 
 // DeferredSendQueue 收集 Agent 任务执行期间工具发起的发送请求，
 // 任务完成后由事件循环统一 Flush，保证"中途不发、执行完再发"。
 type DeferredSendQueue struct {
-	mu    sync.Mutex
-	sends []DeferredSend
+	mu         sync.Mutex
+	sends      []DeferredSend
+	targetType string
+	targetID   int64
+	max        int
+	attempted  int
+	guard      func(context.Context) error
 }
 
 func NewDeferredSendQueue() *DeferredSendQueue {
@@ -81,78 +87,113 @@ func (s DeferredSend) Text() string {
 // 静默内容、无效目标与发送失败的条目不会出现在返回值中，
 // 避免未真正发出的消息被当作已投递写进记忆或抑制最终回复。
 func (q *DeferredSendQueue) Flush(ctx context.Context, a AdapterProvider) []DeferredSend {
-	if q == nil || a == nil {
-		return nil
+	delivered, _ := q.FlushWithReceipts(ctx, a)
+	return delivered
+}
+
+// SendReceipt 关联延迟发送的实际 OneBot 投递结果。
+type SendReceipt struct {
+	Send      DeferredSend
+	MessageID int64
+	Status    string
+}
+
+func (q *DeferredSendQueue) FlushWithReceipts(ctx context.Context, a AdapterProvider) ([]DeferredSend, []SendReceipt) {
+	if q == nil {
+		return nil, nil
 	}
 	q.mu.Lock()
 	sends := q.sends
 	q.sends = nil
 	q.mu.Unlock()
 
-	if len(sends) == 0 {
-		return nil
-	}
-	log.Info("任务执行完成，统一发送排队消息", "count", len(sends))
-
 	delivered := make([]DeferredSend, 0, len(sends))
-	for _, s := range sends {
-		if s.TargetID <= 0 {
-			log.Warn("延迟发送跳过无效目标", "type", s.MessageType, "target", s.TargetID)
-			continue
-		}
-		// 静默内容（LLM 把 __NO_REPLY__ 或纯静默短语当作工具消息发出）不发送，防止占位标记泄漏到群里。
-		if isSilenceToolContent(s.Text()) {
-			log.Info("延迟发送跳过静默内容", "content", s.Text(), "type", s.MessageType, "target", s.TargetID)
-			continue
-		}
-		sent := false
-		switch s.MessageType {
-		case "private":
-			if _, err := a.SendPrivateMsg(s.TargetID, s.Message); err != nil {
-				log.Error("延迟发送私聊消息失败", "target", s.TargetID, "err", err)
-			} else {
-				log.Info("延迟发送私聊消息成功", "target", s.TargetID)
-				sent = true
-			}
-		case "group":
-			if _, err := a.SendGroupMsg(s.TargetID, s.Message); err != nil {
-				log.Error("延迟发送群消息失败", "target", s.TargetID, "err", err)
-			} else {
-				log.Info("延迟发送群消息成功", "target", s.TargetID)
-				sent = true
-			}
+	receipts := make([]SendReceipt, 0, len(sends))
+	for _, send := range sends {
+		receipt := SendReceipt{Send: send, Status: "skipped"}
+		switch {
+		case q.guard != nil && q.guard(ctx) != nil:
+			receipt.Status = "canceled"
+		case q.max > 0 && (send.MessageType != q.targetType || send.TargetID != q.targetID || q.attempted >= q.max):
+			receipt.Status = "skipped"
+		case send.TargetID <= 0 || isSilenceToolContent(send.Text()):
+		case a == nil:
+			receipt.Status = "failed"
 		default:
-			log.Warn("延迟发送忽略未知消息类型", "type", s.MessageType)
+			q.attempted++
+			var err error
+			switch send.MessageType {
+			case "private":
+				if sender, ok := a.(interface {
+					SendPrivateMsgContext(context.Context, int64, any) (int64, error)
+				}); ok {
+					receipt.MessageID, err = sender.SendPrivateMsgContext(ctx, send.TargetID, send.Message)
+				} else {
+					receipt.MessageID, err = a.SendPrivateMsg(send.TargetID, send.Message)
+				}
+			case "group":
+				if sender, ok := a.(interface {
+					SendGroupMsgContext(context.Context, int64, any) (int64, error)
+				}); ok {
+					receipt.MessageID, err = sender.SendGroupMsgContext(ctx, send.TargetID, send.Message)
+				} else {
+					receipt.MessageID, err = a.SendGroupMsg(send.TargetID, send.Message)
+				}
+			default:
+				receipts = append(receipts, receipt)
+				continue
+			}
+			if err != nil {
+				receipt.Status = adapter.DeliveryStatus(receipt.MessageID, err)
+				log.Error("延迟发送失败", "target", send.TargetID, "type", send.MessageType, "err", err)
+			} else {
+				receipt.Status = adapter.DeliveryStatus(receipt.MessageID, nil)
+				if receipt.Status == "sent" {
+					delivered = append(delivered, send)
+				}
+			}
 		}
-		if sent {
-			delivered = append(delivered, s)
-		}
+		receipts = append(receipts, receipt)
 	}
-
-	return delivered
+	return delivered, receipts
 }
 
 // DropDelivery 移除投递到指定会话的交付消息（群管理审核闸门判定违规时丢弃
 // Agent 回复用）：只过滤 Delivery=true 且目标匹配的项，私聊/其他群消息保留。
-func (q *DeferredSendQueue) DropDelivery(messageType string, targetID int64) {
+func (q *DeferredSendQueue) DropDelivery(messageType string, targetID int64) []SendReceipt {
 	if q == nil {
-		return
+		return nil
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	kept := q.sends[:0]
+	var dropped []SendReceipt
 	for _, s := range q.sends {
 		if s.Delivery && s.MessageType == messageType && s.TargetID == targetID {
+			dropped = append(dropped, SendReceipt{Send: s, Status: "blocked"})
 			continue
 		}
 		kept = append(kept, s)
 	}
+	clear(q.sends[len(kept):])
 	q.sends = kept
+	return dropped
 }
 
 // ---------- context 传递 ----------
 
 type deferredQueueKey struct{}
+type sendToolCallKey struct{}
+
+// WithSendToolCall 关联工具调用和该调用入队的消息。
+func WithSendToolCall(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, sendToolCallKey{}, id)
+}
+
+func (q *DeferredSendQueue) AddFromTool(ctx context.Context, send DeferredSend) {
+	send.CallID, _ = ctx.Value(sendToolCallKey{}).(string)
+	q.Add(send)
+}
 
 // WithDeferredSendQueue 将延迟发送队列注入 context，供工具在执行期间入队。
 func WithDeferredSendQueue(ctx context.Context, q *DeferredSendQueue) context.Context {
@@ -230,3 +271,11 @@ func isSilenceToolContent(text string) bool {
 	return strings.Contains(lower, "静默") || strings.Contains(lower, "不回复") || strings.Contains(lower, "不插话") ||
 		strings.Contains(lower, "不响") || strings.Contains(lower, "做空气") || strings.Contains(lower, "装死")
 }
+
+// SetDeliveryPolicy 限制主动轮次投递目标与尝试次数；在执行前配置。
+func (q *DeferredSendQueue) SetDeliveryPolicy(kind string, id int64, max int, guard func(context.Context) error) {
+	q.targetType, q.targetID, q.max, q.guard = kind, id, max, guard
+}
+
+// Attempted 表示是否已有实际发送尝试；失败或回执未知也不能再补发最终回复。
+func (q *DeferredSendQueue) Attempted() bool { return q.attempted > 0 }

@@ -2,7 +2,6 @@
   <div>
     <div class="page-header">
       <div class="page-title"><v-icon class="me-2" color="primary">mdi-reply-circle</v-icon>系统回复设置</div>
-      <div class="page-subtitle">控制机器人的回复行为与消息格式</div>
     </div>
 
     <v-row>
@@ -169,20 +168,20 @@
     <v-dialog v-model="promptDialog" max-width="720">
       <v-card rounded="lg">
         <v-card-title class="d-flex align-center justify-space-between pa-4">
-          <span>自定义判断提示词</span>
+          <span>相关性补充策略</span>
           <v-btn icon="mdi-close" size="small" variant="text" @click="promptDialog = false" />
         </v-card-title>
         <v-divider />
         <v-card-text class="pa-4">
           <v-textarea
             v-model="promptDraft"
-            label="留空使用默认规则；填写后替换默认的「回复规则」"
+            label="留空仅使用默认规则；填写后作为补充策略"
             rows="8"
             density="comfortable" variant="outlined"
             placeholder="例如：&#10;- 只有直接@机器人或请求机器人办事的消息才算相关&#10;- 群友闲聊一律不回复（相关度 < 0.1）"
           />
           <div class="text-caption text-medium-emphasis">
-            自定义提示词将替换相关性判断的「回复规则」部分，消息上下文仍会自动附加。
+            补充策略用于添加群内称呼、示例或阈值偏好；不可变安全规则与 JSON 输出契约始终保留。
           </div>
         </v-card-text>
         <v-divider />

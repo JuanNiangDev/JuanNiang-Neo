@@ -333,7 +333,7 @@ jn.command.register("system memory compact", function(args, event)
     end
     return true
 end, {
-    description = "压缩当前 ChatArea 的短期记忆并写入长期记忆",
+    description = "立即安排当前 ChatArea 的 Memory V2 压缩",
     usage = "/system memory compact",
 })
 

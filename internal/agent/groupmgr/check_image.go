@@ -2,6 +2,7 @@ package groupmgr
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -62,11 +63,22 @@ func (m *Manager) checkImageSpam(ctx context.Context, ev adapter.Event, cfg *mod
 	if len(recent) >= threshold {
 		if warned {
 			// 已警告仍刷 → 禁言
-			_ = m.adp.BanGroupMember(groupID, userID, duration)
-			_, _ = m.dao.StatIncr(ctx, gkey(groupID, "stats:mute"))
+			banErr := m.adp.BanGroupMember(groupID, userID, duration)
+			if banErr == nil {
+				m.recordAction(ctx, groupID, userID, 0, duration, "mute", "succeeded", fmt.Sprintf("因图片刷屏禁言成员 %d %d 秒", userID, duration), nil)
+			} else {
+				m.recordAction(ctx, groupID, userID, 0, duration, "mute", "failed", "因图片刷屏禁言成员", banErr)
+			}
+			if banErr == nil {
+				_, _ = m.dao.StatIncr(ctx, gkey(groupID, "stats:mute"))
+			}
 			metrics.GroupMgrSpamTotal.WithLabelValues("image").Inc()
 			log.Info("图片刷屏禁言", "user", userID, "group", groupID, "duration", duration)
-			m.notifyAdmins(ev, itoa(userID)+" 因图片刷屏被禁言 "+strconv.FormatInt(int64(duration), 10)+"s")
+			if banErr == nil {
+				m.notifyAdmins(ev, itoa(userID)+" 因图片刷屏被禁言 "+strconv.FormatInt(int64(duration), 10)+"s")
+			} else {
+				m.notifyAdmins(ev, itoa(userID)+" 图片刷屏禁言失败，请人工处理")
+			}
 			m.imgMu.Lock()
 			delete(m.imgState, key)
 			delete(m.imgWarn, key)
@@ -74,11 +86,12 @@ func (m *Manager) checkImageSpam(ctx context.Context, ev adapter.Event, cfg *mod
 			// 禁言后清理 kv 持久化窗口（防无限增长：ims: 行只写不读/不清理会持续膨胀）
 			_ = m.dao.StatDelete(ctx, key)
 		} else {
-			m.imgMu.Lock()
-			m.imgWarn[key] = true
-			m.imgMu.Unlock()
-			m.replyGroupImage(ev, "做文明群友，杜绝刷屏哦！", imgShuapingB64)
-			_, _ = m.dao.StatIncr(ctx, gkey(groupID, "stats:warn"))
+			if m.replyGroupImage(ev, "做文明群友，杜绝刷屏哦！", imgShuapingB64) {
+				m.imgMu.Lock()
+				m.imgWarn[key] = true
+				m.imgMu.Unlock()
+				_, _ = m.dao.StatIncr(ctx, gkey(groupID, "stats:warn"))
+			}
 		}
 		return true
 	}

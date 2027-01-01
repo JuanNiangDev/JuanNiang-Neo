@@ -23,10 +23,9 @@
 -- prompts: 提示词模板表
 -- chat_areas: 聊天区域表
 -- sessions: 会话表
--- short_term_memories: 短期记忆配置表
--- long_term_memories: 长期记忆配置表
--- long_term_memory_items: 长期记忆条目表
 -- background_tasks: 后台任务表
 -- chat_records: 聊天记录表
 -- plugins: Lua 插件元数据表
 -- acl_rules: ACL 规则表
+
+-- Memory V2 表由 internal/memory/dao.Setup 自动创建；V1 专属表只读保留，不再建表。

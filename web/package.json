@@ -9,7 +9,8 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview --port 5050",
     "typecheck": "vue-tsc --noEmit",
-    "lint": "eslint . --ext .vue,.js,.ts --fix"
+    "lint": "eslint . --ext .vue,.js,.ts --fix",
+    "sync:contributors": "node scripts/sync-contributors.mjs"
   },
   "dependencies": {
     "@codemirror/lang-json": "^6.0.2",

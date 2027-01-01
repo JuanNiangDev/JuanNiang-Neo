@@ -4,6 +4,7 @@ import (
 	"JuanNiang-Neo/internal/core/models"
 	"context"
 	"errors"
+	"strconv"
 
 	"gorm.io/gorm"
 )
@@ -24,12 +25,20 @@ func (d *ChatAreaDAO) GetOrCreate(ctx context.Context, areaType models.AreaType,
 		return nil, err
 	}
 
-	area = models.ChatArea{
-		ID:       newUUID(),
-		AreaType: areaType,
-		TargetID: targetID,
-	}
-	if err := d.db.WithContext(ctx).Create(&area).Error; err != nil {
+	err = d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if tx.Dialector.Name() == "postgres" {
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))", "chatarea:"+string(areaType), strconv.FormatInt(targetID, 10)).Error; err != nil {
+				return err
+			}
+		}
+		err := tx.Where("area_type = ? AND target_id = ?", areaType, targetID).First(&area).Error
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		area = models.ChatArea{ID: newUUID(), AreaType: areaType, TargetID: targetID}
+		return tx.Create(&area).Error
+	})
+	if err != nil {
 		return nil, err
 	}
 	return &area, nil

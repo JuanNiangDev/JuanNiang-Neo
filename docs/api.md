@@ -304,27 +304,52 @@ MCP（Model Context Protocol，SSE 传输）服务器配置 CRUD，支持运行�
 
 ## 6. Memory
 
-短期/长期记忆**配置**管理（按 ChatArea）。短期消息实际存 Redis，长期条目存 Postgres，本组接口只管理配置元数据。对话时长期记忆默认**按消息语义召回**（gram → pg_trgm 倒排候选 + similarity 排序，空候选回退最近 5 条），环境变量 `LTM_RECALL_MODE=recent` 可回退旧行为。
+V1 配置与 sync-rag API 已移除。旧前端入口重定向到 `/memory-v2`，升级通过 CLI 显式导入。
 
-### GET /memory/:chatAreaID/short-term
-获取短期记忆配置，不存在则自动创建（`window_size=100, auto_compact=true`）。
+### Memory V2
 
-**data** `ShortTermMemoryResp`: `id`、`chat_area_id`、`window_size` int、`auto_compact` bool、`created_at`。
+Social Memory V2.1 以 Postgres 为事实来源，所有条目严格按 ChatArea UUID 和当前
+参与成员隔离；插件结果可按 PPID/execution ID 审计。以下接口均需管理员 JWT。
 
-### PUT /memory/:chatAreaID/short-term
-更新短期记忆配置，同步运行时 MemoryGroup。
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/memory-v2/status` | 查看 legacy 导入数量与 formation/outbox 队列状态 |
+| GET | `/memory-v2/items` | 按 `chat_area_id/ppid/execution_id/kind/status/limit/offset` 查询 |
+| POST | `/memory-v2/items` | 手工新增 ChatArea fact/profile/episode/relationship/state/group_culture/legacy_summary |
+| GET | `/memory-v2/items/:id/sources` | 查看 ChatRecord、OneBot message、插件 execution 与内容哈希来源 |
+| DELETE | `/memory-v2/items/:id` | 禁用条目并通过 outbox 删除 RAG 索引 |
+| POST | `/memory-v2/items/:id/pin` | 以 `{pinned}` 固定/取消固定；pin 可恢复 dormant 条目 |
+| POST | `/memory-v2/items/:id/correct` | 以 `{content}` 生成纠正版本，旧版本保留为 superseded |
+| GET | `/memory-v2/users/:userID/items?chat_area_id=` | 查看该成员在指定 ChatArea 的画像和经历 |
+| POST | `/memory-v2/evidence/chat-records/:id/forget` | 原文 tombstone 与派生记忆来源级联失效 |
+| GET/PUT | `/memory-v2/policies/:chatAreaID` | 获取/保存 ChatArea policy；`_global` 表示全局默认 |
+| GET/POST | `/memory-v2/persona` | 列出或创建 learned_style / autobiographical 条目；核心人格归属 personality Prompt |
+| GET | `/memory-v2/plugin-items` | 按 PPID、execution、kind 查询插件记忆 |
+| GET | `/memory-v2/plugin-executions` | 按 ChatArea、PPID、状态查询插件 execution 审计链 |
+| GET | `/memory-v2/plugin-policies` | 列出单插件策略覆盖 |
+| PUT | `/memory-v2/plugin-policies/:ppid` | 设置插件 working/none 与 explicit/extract 覆盖 |
+| POST | `/memory-v2/chat-areas/:chatAreaID/forget` | 遗忘工作窗口、Postgres 记忆及 namespace 索引 |
+| POST | `/memory-v2/chat-areas/:chatAreaID/rebuild-namespace` | 从 Postgres 排队重建 `chat_area:<uuid>` |
+| GET | `/memory-v2/outbox?status=&limit=` | 查看 RAG upsert/delete outbox |
+| POST | `/memory-v2/outbox/:id/retry` | 立即重新排队一条非 running outbox |
 
-**Body**: `window_size` int、`auto_compact` bool（均必填）。**data** `ShortTermMemoryResp`。
+Policy 字段：`working_ttl_seconds`（最大 30 天）、`working_window`（1–1000）、
+`formation_threshold`、`idle_formation_seconds`、`plugin_output`（working/none）、
+`plugin_long_term`（explicit/extract）、`short_decay_days`（默认 30）、
+`long_decay_days`（默认 200）、`protection_line`（默认 0.5）、
+`dormant_threshold`（默认 0.1）、`dormant_grace_days`（默认 30）和 `enabled`。
 
-### GET /memory/:chatAreaID/long-term
-获取长期记忆配置，不存在自动创建（`hot_area_size=10, hot_memory_ttl=86400`）。
+召回不会强化 strength；只有新的独立证据会把 strength 重置为 1 并增加
+`reinforcement_count`。低于 dormant 阈值的条目退出 RAG 和模型上下文，但在宽限期
+内仍可审计、纠正或 pin 恢复；只有 pin（`protection=1`）停止衰减。
 
-**data** `LongTermMemoryResp`: `id`、`chat_area_id`、`hot_area_size` int、`hot_memory_ttl` int（秒）、`created_at`。
+手工新增条目必须为 `scope=chat_area` 且提供 `chat_area_id`；`state` 必须有
+`expires_at`。全局人格只能通过 `/memory-v2/persona` 管理，聊天事实不能绕过分层
+写入 `agent:global`。
 
-### PUT /memory/:chatAreaID/long-term
-更新长期记忆配置。
-
-**Body**: `hot_area_size` int、`hot_memory_ttl` int（均必填）。**data** `LongTermMemoryResp`。
+插件输出策略按最严格层合并：单次 `memory=none`、插件级 `none` 或 ChatArea
+`plugin_output=none` 任一命中即不写入；自动提取要求 manifest、插件覆盖和
+ChatArea policy 同时允许 `extract`。
 
 ---
 
@@ -348,6 +373,10 @@ Prompt 模板 CRUD。
 | `is_active` | bool | 是否激活 |
 | `is_system` | bool | 系统锁定（禁改/删/停用） |
 | `created_at` | time | 创建时间 |
+
+### GET /prompts/preview
+
+编译预览当前静态系统指令。返回不可变内核与已激活 System / Personality / Custom 的 `version`、SHA-256 `hash`、`bytes`、`runes`、近似 `estimated_tokens`、`warnings` 和最终 `content`。会话身份、技能、记忆、知识与当前消息属于每轮动态上下文，不在预览中展开。
 
 ### POST /prompts
 新增 Prompt。**禁止 `type=system`**。
@@ -738,7 +767,7 @@ CronJob 增删改/toggle 后**自动 reload** 调度器（`robfig/cron`，6 字�
 ### PUT /reply-strategy
 更新（不再接受 `strategy` 字段，策略恒为 `relevance`）。
 
-**Body** `UpdateReplyStrategyReq`: `relevance_threshold`（必填）；`bot_name`、`strip_markdown`、`agent_lite`（可选）；`relevance_prompt`（相关性检测自定义提示词，空=默认）、`relevance_model`（相关性检测 Text Provider ID，空=默认）、`relevance_timeout`（相关性判断超时秒，0=默认 10s，范围 1-120）、`judge_fail_policy`（`drop`/`reply`，空=默认 `drop`）。
+**Body** `UpdateReplyStrategyReq`: `relevance_threshold`（必填）；`bot_name`、`strip_markdown`、`agent_lite`（可选）；`relevance_prompt`（相关性检测补充策略，空=仅使用默认；不可替换安全内核和 JSON 契约）、`relevance_model`（相关性检测 Text Provider ID，空=默认）、`relevance_timeout`（相关性判断超时秒，0=默认 10s，范围 1-120）、`judge_fail_policy`（`drop`/`reply`，空=默认 `drop`）。
 
 **data** `ReplyStrategyResp`。
 
@@ -981,7 +1010,7 @@ Plugin 与 Agent 发送消息时，用 `[CQ:image,file=imgs://<id>]` 引用图�
 
 ### GET /group-mgr/config
 
-群管理配置。**data** `GroupMgrConfigResp`: `enabled`、`llm_review`、`black_min_score`（黑名单语录命中阈值，默认 0.7）、`llm_batch_window`（LLM 判定批窗口秒数，默认 3）、`llm_context_count`（LLM 送审附带各群最近聊天记录条数，默认 20，0=关闭）、`exclude_groups`（排除检测的群 ID 列表）、`llm_prompt`（统一检测提示词）。旧字段 `high_score`/`low_score`/`fallback_score`/`llm_criteria`/`llm_gray_prompt`/`llm_high_risk_prompt`/`white_min_score`/`white_gc_interval_days` 已废弃（白名单语录体系已剔除，列保留兼容不再使用）。
+群管理配置。**data** `GroupMgrConfigResp`: `enabled`、`llm_review`、`black_min_score`（黑名单语录命中阈值，默认 0.7）、`llm_batch_window`（LLM 判定批窗口秒数，默认 3）、`llm_context_count`（LLM 送审附带各群最近聊天记录条数，默认 20，0=关闭）、`exclude_groups`（排除检测的群 ID 列表）、`llm_prompt`（审核补充策略，不替换不可变安全内核、默认政策和 JSON 契约）。旧字段 `high_score`/`low_score`/`fallback_score`/`llm_criteria`/`llm_gray_prompt`/`llm_high_risk_prompt`/`white_min_score`/`white_gc_interval_days` 已废弃（白名单语录体系已剔除，列保留兼容不再使用）。
 
 ### PUT /group-mgr/config
 
@@ -1055,13 +1084,9 @@ txt 导入黑名单违禁语录（multipart `file`，一行一个，≤1MB/≤20
 ### POST /group-mgr/test
 链路测试（不处罚、不写库）。**Body** `{text string}`。**data** `GroupMgrTestResp`: `text`、`card`、`word`、`word_cat`、`rag_ok`、`black_score`、`black_phrase`、`verdict`（punish/review/pass）、`reason`。
 
-### POST /memory/sync-rag
-
-长期记忆手动全量同步向量库（`LongTermMemItem` 按 50 条/批幂等 upsert，补齐 Compact 双写前的历史记忆）。RAG 未启用返回 `ready:false` + 提示。**data** `{ready bool, synced int, failed int, total int}`。
-
 ### 记忆 / 白名单 GC
 
-- 长期记忆 GC（`HagoCenter.StartLongTermMemoryGC`）：默认 7 天执行一次，清理最近周期内未召回（`last_recalled_at` 为空或超期）的 5 条（Postgres + RAG 双删）。周期 `LongTermMemory.GCIntervalDays`，记忆页可配置。
+- Memory V2 GC 按区域策略进行强度衰减、休眠和过期，通过 outbox 同步索引。旧长期记忆 GC 已移除。
 - 白名单语录 GC（`Manager.StartWhiteGC`）：默认 7 天执行一次，清理最近周期内未命中（`last_used_at` 为空或超期）的 5 条白名单语录（Postgres + RAG 双删）。周期 `GroupMgrConfig.WhiteGCIntervalDays`，群管理参数面板可配置。
 
 ---
@@ -1079,3 +1104,28 @@ txt 导入黑名单违禁语录（multipart `file`，一行一个，≤1MB/≤20
 | 前端未构建（`index.html` 缺失） | 200 + 引导提示页（"请先构建前端"） |
 
 实现：`internal/web/web.go::SPAHandler(webDir)`，在 `engine.New` 中通过 `h.NoRoute(...)` 注册；不嵌入二进制，磁盘上 `WEB_DIR`（默认 `web/dist`）为准；开发期 Vite `:3000` 代理 `/api`→`:8090`，Go 的 fallback 不会被触发。
+
+### Prompt V2 与证据接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET/POST | `/memory-v2/persona` | 列表/创建表达风格、自传候选 |
+| GET/PUT/DELETE | `/memory-v2/persona/:id` | 详情/修改/软删除；核心人格不接受 |
+| PUT | `/memory-v2/persona/:id/toggle` | `{is_active}` 激活/停用 |
+| GET | `/memory-v2/plugin-policies/catalog` | 已安装、停用及卸载后留存策略；返回 manifest、override、current 与策略来源 |
+| PUT | `/memory-v2/plugin-policies/:ppid` | 保存覆盖，不得突破 manifest 或区域策略限制 |
+| GET | `/chat-areas/:id/evidence` | 全部新旧原文的分页脱敏投影 |
+| GET | `/chat-areas/:id/evidence/:recordID` | 同时校验区域和记录 ID 的详情 |
+| POST | `/chat-areas/:id/evidence/:recordID/forget` | 撤销原文，级联派生记忆、摘要及审计投影 |
+| GET | `/memory-v2/status` | 最近 CLI 运行、导入数量、形成及索引队列 |
+
+证据列表支持 `source=user/agent/plugin/groupmgr/legacy`、`status=visible/revoked`、RFC3339 `from/through`（左闭右开）、`limit=1..100` 和非负 `offset`。正文与工具摘要先脱敏再限长；敏感内容仅元数据，已撤销记录正文屏蔽。证据不是仅从 memory_sources 反查的子集，也不受历史归档切换点截断。
+
+
+## 群聊主动活跃与管理记忆
+
+参见 [群聊主动活跃与群管理记忆](group-activity.md)：独立策略、单轮触发、Agent 权限与投递限制、管理回执、Memory V2 事件及 API。
+
+### Memory V2 有效状态
+
+记忆列表的 `effective_status` 按 `expires_at` 与请求时刻计算；`status` 保留数据库生命周期值。`status=active/expired` 筛选和分页计数使用有效状态，GC 执行前也不会将到期条目计入活跃结果。
