@@ -5,8 +5,15 @@ import (
 	"sync"
 	"time"
 
+	rag "JuanNiang-Neo/infrastructure/rag"
+	ragcaller "JuanNiang-Neo/infrastructure/rag/handler"
+	sandbox "JuanNiang-Neo/infrastructure/sandbox"
+	sandboxcaller "JuanNiang-Neo/infrastructure/sandbox/handler"
+	t2i "JuanNiang-Neo/infrastructure/t2i"
+	t2icaller "JuanNiang-Neo/infrastructure/t2i/handler"
 	"JuanNiang-Neo/internal/adapter"
 	"JuanNiang-Neo/internal/agent"
+	cronjobmgr "JuanNiang-Neo/internal/agent/cronjob"
 	"JuanNiang-Neo/internal/agent/groupmgr"
 	"JuanNiang-Neo/internal/agent/joinreview"
 	"JuanNiang-Neo/internal/agent/mcp"
@@ -21,15 +28,8 @@ import (
 	"JuanNiang-Neo/internal/core/imgstore"
 	"JuanNiang-Neo/internal/groupactivity"
 	"JuanNiang-Neo/internal/logging"
-	"JuanNiang-Neo/internal/pluggin"
-	cronjobmgr "JuanNiang-Neo/internal/agent/cronjob"
 	memoryv2 "JuanNiang-Neo/internal/memory"
-	rag "JuanNiang-Neo/infrastructure/rag"
-	ragcaller "JuanNiang-Neo/infrastructure/rag/handler"
-	sandbox "JuanNiang-Neo/infrastructure/sandbox"
-	sandboxcaller "JuanNiang-Neo/infrastructure/sandbox/handler"
-	t2i "JuanNiang-Neo/infrastructure/t2i"
-	t2icaller "JuanNiang-Neo/infrastructure/t2i/handler"
+	"JuanNiang-Neo/internal/pluggin"
 )
 
 type Service struct {
