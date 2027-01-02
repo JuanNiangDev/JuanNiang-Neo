@@ -1,6 +1,40 @@
 package adapter
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
+
+func TestResolveNestedForwardImages(t *testing.T) {
+	p := &Adapter{}
+	p.SetImageResolver(func(file string) (string, bool) {
+		if file != "imgs://asset" {
+			t.Errorf("unexpected image lookup: %s", file)
+		}
+		return "base64://aW1n", true
+	})
+	p.SetStickerResolver(func(id string) (string, bool) {
+		if id != "smile" {
+			t.Errorf("unexpected sticker ID: %s", id)
+		}
+		return "base64://c3Rr", true
+	})
+	node := func(content ...Segment) Segment {
+		return Segment{Type: "node", Data: map[string]any{"nickname": "日报", "content": content}}
+	}
+	ref := Segment{Type: "node", Data: map[string]any{"id": 42}}
+	message := func(img, sticker Segment) []Segment {
+		return []Segment{ref, node(Text("摘要"), node(img, sticker, Image("https://example.org/card.png"), Image("base64://YWJj")))}
+	}
+	input := message(Image("imgs://asset"), Image("stk://smile"))
+	want := message(Image("base64://aW1n"), Sticker("base64://c3Rr"))
+	if got := p.resolveImageAssets(input); !reflect.DeepEqual(got, want) {
+		t.Errorf("nested message: got %#v, want %#v", got, want)
+	}
+	if !reflect.DeepEqual(input, message(Image("imgs://asset"), Image("stk://smile"))) {
+		t.Error("resolving images changed the original forward nodes")
+	}
+}
 
 // TestParseForwardMsgID 合并转发响应的 message_id 解析：
 // 兼容 JSON 数字（LLBot/NapCat）与十进制字符串（go-cqhttp），非法/缺失值必须报错，

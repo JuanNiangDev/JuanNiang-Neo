@@ -3,6 +3,7 @@ package adapter
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 )
@@ -504,7 +505,7 @@ func normalizeMessage(msg any) any {
 }
 
 // resolveImageAssets 把消息中的图床图片引用（file="imgs://<id>"）与表情引用（file="stk://<短UUID>"）
-// 替换为 base64。纯文本消息（不含 CQ 码）原样返回；只处理 []Segment。
+// 替换为 base64。转发节点内的消息段沿用同一组解析器，保留原始消息供出站事件使用。
 func (p *Adapter) resolveImageAssets(msg any) any {
 	segs, ok := msg.([]Segment)
 	if !ok || len(segs) == 0 {
@@ -514,21 +515,30 @@ func (p *Adapter) resolveImageAssets(msg any) any {
 	imageResolver := p.imageResolver
 	stickerResolver := p.stickerResolver
 	p.mu.RUnlock()
+	return resolveSegmentAssets(segs, imageResolver, stickerResolver)
+}
+
+func resolveSegmentAssets(segs []Segment, imageResolver, stickerResolver func(string) (string, bool)) []Segment {
 	out := make([]Segment, len(segs))
 	for i, seg := range segs {
-		if seg.Type == "image" {
-			if f, ok := seg.Data["file"].(string); ok && f != "" {
-				// 表情引用：stk://<短UUID> → 短 UUID 查表情 → 图床长 UUID → base64，强制 subType=1
-				if strings.HasPrefix(f, "stk://") && stickerResolver != nil {
-					if b64, resolved := stickerResolver(strings.TrimPrefix(f, "stk://")); resolved {
-						seg.Data["file"] = b64
-						seg.Data["subType"] = 1
-					}
-				} else if imageResolver != nil {
-					// 图床图片引用：imgs://<id>（含普通图片/富文本内嵌表情场景）
-					if b64, resolved := imageResolver(f); resolved {
-						seg.Data["file"] = b64
-					}
+		switch seg.Type {
+		case "node":
+			if content, ok := seg.Data["content"].([]Segment); ok {
+				seg.Data = maps.Clone(seg.Data)
+				seg.Data["content"] = resolveSegmentAssets(content, imageResolver, stickerResolver)
+			}
+		case "image":
+			file, _ := seg.Data["file"].(string)
+			if id, ok := strings.CutPrefix(file, "stk://"); ok && stickerResolver != nil {
+				if b64, resolved := stickerResolver(id); resolved {
+					seg.Data = maps.Clone(seg.Data)
+					seg.Data["file"] = b64
+					seg.Data["subType"] = 1
+				}
+			} else if strings.HasPrefix(file, "imgs://") && imageResolver != nil {
+				if b64, resolved := imageResolver(file); resolved {
+					seg.Data = maps.Clone(seg.Data)
+					seg.Data["file"] = b64
 				}
 			}
 		}

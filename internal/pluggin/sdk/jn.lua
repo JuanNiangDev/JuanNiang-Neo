@@ -90,6 +90,7 @@ M.json = json
 --       ob.send_group_msg(gid, {{type="music", data={type="custom", url=跳转链接,
 --           audio=音频直链, title=歌名, image=封面, content=歌手}}})
 ---@class jn.OneBot11
+---@field supports_nested_forward boolean 支持嵌套 node 消息段。消息段数组最多 16 层，单次发送的转发节点和消息段合计最多 4096 个。循环引用或超限将抛出 Lua 参数错误。
 ---@field send_private_msg fun(user_id: number, message: string|table, reply_to?: number): boolean, string? 异步发送私聊消息，不阻塞（reply_to=引用回复的消息ID，可选）
 ---@field send_group_msg fun(group_id: number, message: string|table, reply_to?: number): boolean, string? 异步发送群消息，不阻塞（reply_to=引用回复的消息ID，可选）
 ---@field send_private_msg_sync fun(user_id: number, message: string|table, reply_to?: number): boolean, string? 同步发送私聊消息，等待结果（reply_to=引用回复的消息ID，可选）
